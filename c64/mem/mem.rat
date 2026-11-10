@@ -1,0 +1,38 @@
+; c64_go c64/mem
+mem__Copy:
+        lda mem__Copy__args
+        sta zp_ptr1
+        lda mem__Copy__args+1
+        sta zp_ptr1+1
+        lda mem__Copy__args+2
+        sta zp_ptr0
+        lda mem__Copy__args+3
+        sta zp_ptr0+1
+        lda mem__Copy__args+4
+        sta rt_n
+        lda mem__Copy__args+5
+        sta rt_n+1
+        jmp rt_memcpy
+
+mem__Fill:
+        lda mem__Fill__args
+        sta zp_ptr1
+        lda mem__Fill__args+1
+        sta zp_ptr1+1
+        lda mem__Fill__args+4
+        ldy #0
+        ldx mem__Fill__args+3
+        beq @rest
+@page:  sta (zp_ptr1),y
+        iny
+        bne @page
+        inc zp_ptr1+1
+        dex
+        bne @page
+@rest:  ldx mem__Fill__args+2
+        beq @done
+@byte:  sta (zp_ptr1),y
+        iny
+        dex
+        bne @byte
+@done:  rts

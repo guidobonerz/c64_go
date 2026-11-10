@@ -1,0 +1,18 @@
+[package]
+name = "c64_go"
+version = "0.1.0"
+edition = "2021"
+description = "Compiles Go programs for the Commodore 64"
+build = "build.rs"
+
+[[bin]]
+name = "c64_go"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+
+[dev-dependencies]
+png = "0.17"

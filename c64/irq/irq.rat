@@ -1,0 +1,102 @@
+; c64_go c64/irq: raster interrupt dispatcher
+; The KERNAL entry at $FF48 has pushed A, X, Y.
+
+irq__dispatch:
+        lda $d019
+        sta $d019               ; acknowledge
+        and #1
+        bne @raster
+        jmp $ea31               ; not ours
+@raster:
+        ; save the runtime registers $02-$15 and the pointers $fb-$fe
+        ldx #$13
+@save:  lda $02,x
+        pha
+        dex
+        bpl @save
+        lda $fb
+        pha
+        lda $fc
+        pha
+        lda $fd
+        pha
+        lda $fe
+        pha
+        ; set up the next handler's line first: if this handler runs past
+        ; it, the VIC latches the interrupt and it follows right after.
+        lda irq__cur
+        sta irq__this
+        tay
+        iny
+        cpy irq__count
+        bcc @next
+        ldy #0
+@next:  sty irq__cur
+        lda irq__lines,y
+        sta $d012
+        ; call handlers[this]
+        lda irq__this
+        asl a
+        tax
+        lda irq__handlers,x
+        sta rt_jvec
+        lda irq__handlers+1,x
+        sta rt_jvec+1
+        jsr rt_jsrind
+        ; restore
+        pla
+        sta $fe
+        pla
+        sta $fd
+        pla
+        sta $fc
+        pla
+        sta $fb
+        ldx #0
+@rest:  pla
+        sta $02,x
+        inx
+        cpx #$14
+        bne @rest
+        ; after the last handler of the frame: KERNAL keyboard scan and clock
+        lda irq__cur
+        bne @short
+        jmp $ea31
+@short: jmp $ea81
+
+irq__install:
+        sei
+        lda #$7f
+        sta $dc0d               ; CIA1 interrupts off
+        lda $dc0d
+        lda #<irq__dispatch
+        sta $0314
+        lda #>irq__dispatch
+        sta $0315
+        lda #0
+        sta irq__cur
+        lda irq__lines
+        sta $d012
+        lda $d011
+        and #$7f
+        sta $d011
+        lda #1
+        sta $d01a
+        sta $d019
+        cli
+        rts
+
+irq__uninstall:
+        sei
+        lda #0
+        sta $d01a
+        lda #$ff
+        sta $d019
+        lda #$31
+        sta $0314
+        lda #$ea
+        sta $0315
+        lda #$81
+        sta $dc0d
+        cli
+        rts

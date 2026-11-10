@@ -1,0 +1,17 @@
+; c64_go c64/sys
+sys__Exit = rt_exit
+
+sys__Sei:
+        sei
+        rts
+
+sys__Cli:
+        cli
+        rts
+
+; A/X = address, Y = value for A
+sys__Jsr:
+        sta rt_jvec
+        stx rt_jvec+1
+        tya
+        jmp (rt_jvec)

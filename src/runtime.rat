@@ -1,0 +1,475 @@
+; ---- c64_go runtime ----
+; Zero page: $02-$15 belong to the runtime, $16-$8f to //go64:zp variables.
+; $02-$8f are saved at start and restored when main returns, so BASIC
+; survives. $fb-$fe are the pointer registers.
+rt_a     = $02          ; 4 bytes: operand / quotient
+rt_b     = $06          ; 4 bytes: operand
+rt_r     = $0a          ; 4 bytes: result / remainder
+rt_n     = $0e          ; 2 bytes: count
+rt_t     = $10          ; 4 bytes: scratch
+rt_jvec  = $14          ; 2 bytes: indirect call vector
+zp_ptr0  = $fb
+zp_ptr1  = $fd
+
+; BSS layout of the runtime (rtBssSize = 160 in the compiler)
+rt_zpsave  = __bss          ; 142 bytes
+rt_sp      = __bss + 142
+rt_irqsave = __bss + 143    ; 2 bytes
+rt_port    = __bss + 145
+rt_d018    = __bss + 146
+rt_d011    = __bss + 147
+rt_d016    = __bss + 148
+rt_dd00    = __bss + 149
+rt_d020    = __bss + 150
+rt_d021    = __bss + 151
+rt_d015    = __bss + 152
+
+rt_start:
+        ldx #0
+@save:  lda $02,x
+        sta rt_zpsave,x
+        lda #0
+        sta $02,x
+        inx
+        cpx #$8e
+        bne @save
+        tsx
+        stx rt_sp
+        lda $0314
+        sta rt_irqsave
+        lda $0315
+        sta rt_irqsave+1
+        lda $01
+        sta rt_port
+        lda $d018
+        sta rt_d018
+        lda $d011
+        sta rt_d011
+        lda $d016
+        sta rt_d016
+        lda $dd00
+        sta rt_dd00
+        lda $d020
+        sta rt_d020
+        lda $d021
+        sta rt_d021
+        lda $d015
+        sta rt_d015
+        cld
+        jsr rt_main
+; rt_exit returns to BASIC from anywhere (also from c64.Exit).
+rt_exit:
+        sei
+        ldx rt_sp
+        txs
+        lda rt_irqsave
+        sta $0314
+        lda rt_irqsave+1
+        sta $0315
+        lda #0
+        sta $d01a
+        lda #$ff
+        sta $d019
+        lda #$81
+        sta $dc0d
+        lda rt_port
+        sta $01
+        lda rt_dd00
+        sta $dd00
+        lda rt_d018
+        sta $d018
+        lda rt_d011
+        sta $d011
+        lda rt_d016
+        sta $d016
+        lda rt_d015
+        sta $d015
+        lda #0
+        sta $d404
+        sta $d40b
+        sta $d412
+        sta $d418
+        cli
+        ldx #0
+@rest:  lda rt_zpsave,x
+        sta $02,x
+        inx
+        cpx #$8e
+        bne @rest
+        rts
+
+; rt_jsrind: call the routine whose address is in rt_jvec.
+rt_jsrind:
+        jmp (rt_jvec)
+
+; rt_panic / rt_panic_msg (message: zp_ptr0, length rt_n)
+rt_panic:
+        lda #0
+        sta rt_n
+        sta rt_n+1
+rt_panic_msg:
+        lda #2
+        sta $d020
+        lda #$0d
+        jsr $ffd2
+        ldx #0
+@pt:    lda rt_panic_text,x
+        beq @pm
+        jsr $ffd2
+        inx
+        bne @pt
+@pm:    jsr rt_print_str
+        lda #$0d
+        jsr $ffd2
+        jmp rt_exit
+rt_panic_text:
+        .byte $50, $41, $4e, $49, $43, $3a, $20, 0     ; "PANIC: "
+
+; rt_mul16: rt_r = rt_a * rt_b (low 16 bits; rt_a, rt_b destroyed)
+rt_mul16:
+        lda #0
+        sta rt_r
+        sta rt_r+1
+        ldx #16
+@loop:  lsr rt_b+1
+        ror rt_b
+        bcc @skip
+        clc
+        lda rt_r
+        adc rt_a
+        sta rt_r
+        lda rt_r+1
+        adc rt_a+1
+        sta rt_r+1
+@skip:  asl rt_a
+        rol rt_a+1
+        dex
+        bne @loop
+        rts
+
+; rt_mul32: rt_r = rt_a * rt_b (low 32 bits)
+rt_mul32:
+        lda #0
+        sta rt_r
+        sta rt_r+1
+        sta rt_r+2
+        sta rt_r+3
+        ldx #32
+@loop:  lsr rt_b+3
+        ror rt_b+2
+        ror rt_b+1
+        ror rt_b
+        bcc @skip
+        clc
+        lda rt_r
+        adc rt_a
+        sta rt_r
+        lda rt_r+1
+        adc rt_a+1
+        sta rt_r+1
+        lda rt_r+2
+        adc rt_a+2
+        sta rt_r+2
+        lda rt_r+3
+        adc rt_a+3
+        sta rt_r+3
+@skip:  asl rt_a
+        rol rt_a+1
+        rol rt_a+2
+        rol rt_a+3
+        dex
+        bne @loop
+        rts
+
+; rt_divu16: rt_a = rt_a / rt_b, rt_r = rt_a % rt_b (unsigned)
+rt_divu16:
+        lda #0
+        sta rt_r
+        sta rt_r+1
+        ldx #16
+@loop:  asl rt_a
+        rol rt_a+1
+        rol rt_r
+        rol rt_r+1
+        lda rt_r
+        sec
+        sbc rt_b
+        tay
+        lda rt_r+1
+        sbc rt_b+1
+        bcc @skip
+        sta rt_r+1
+        sty rt_r
+        inc rt_a
+@skip:  dex
+        bne @loop
+        rts
+
+; rt_divs16: signed, truncating like Go (remainder has the sign of rt_a)
+rt_divs16:
+        lda rt_a+1
+        sta rt_t
+        eor rt_b+1
+        sta rt_t+1
+        bit rt_a+1
+        bpl @pa
+        sec
+        lda #0
+        sbc rt_a
+        sta rt_a
+        lda #0
+        sbc rt_a+1
+        sta rt_a+1
+@pa:    bit rt_b+1
+        bpl @pb
+        sec
+        lda #0
+        sbc rt_b
+        sta rt_b
+        lda #0
+        sbc rt_b+1
+        sta rt_b+1
+@pb:    jsr rt_divu16
+        bit rt_t+1
+        bpl @q
+        sec
+        lda #0
+        sbc rt_a
+        sta rt_a
+        lda #0
+        sbc rt_a+1
+        sta rt_a+1
+@q:     bit rt_t
+        bpl @r
+        sec
+        lda #0
+        sbc rt_r
+        sta rt_r
+        lda #0
+        sbc rt_r+1
+        sta rt_r+1
+@r:     rts
+
+; rt_divu32: rt_a = rt_a / rt_b, rt_r = rt_a % rt_b (unsigned, 32 bit)
+rt_divu32:
+        lda #0
+        sta rt_r
+        sta rt_r+1
+        sta rt_r+2
+        sta rt_r+3
+        ldx #32
+@loop:  asl rt_a
+        rol rt_a+1
+        rol rt_a+2
+        rol rt_a+3
+        rol rt_r
+        rol rt_r+1
+        rol rt_r+2
+        rol rt_r+3
+        sec
+        lda rt_r
+        sbc rt_b
+        sta rt_t
+        lda rt_r+1
+        sbc rt_b+1
+        sta rt_t+1
+        lda rt_r+2
+        sbc rt_b+2
+        sta rt_t+2
+        lda rt_r+3
+        sbc rt_b+3
+        bcc @skip
+        sta rt_r+3
+        lda rt_t+2
+        sta rt_r+2
+        lda rt_t+1
+        sta rt_r+1
+        lda rt_t
+        sta rt_r
+        inc rt_a
+@skip:  dex
+        bne @loop
+        rts
+
+; rt_neg32 negates the 4 bytes at zero page address X.
+rt_neg32:
+        sec
+        lda #0
+        sbc $00,x
+        sta $00,x
+        lda #0
+        sbc $01,x
+        sta $01,x
+        lda #0
+        sbc $02,x
+        sta $02,x
+        lda #0
+        sbc $03,x
+        sta $03,x
+        rts
+
+; rt_divs32: signed 32 bit division (signs kept in rt_n)
+rt_divs32:
+        lda rt_a+3
+        sta rt_n
+        eor rt_b+3
+        sta rt_n+1
+        bit rt_a+3
+        bpl @pa
+        ldx #rt_a
+        jsr rt_neg32
+@pa:    bit rt_b+3
+        bpl @pb
+        ldx #rt_b
+        jsr rt_neg32
+@pb:    jsr rt_divu32
+        bit rt_n+1
+        bpl @q
+        ldx #rt_a
+        jsr rt_neg32
+@q:     bit rt_n
+        bpl @r
+        ldx #rt_r
+        jsr rt_neg32
+@r:     rts
+
+; rt_memcpy: copy rt_n bytes from (zp_ptr0) to (zp_ptr1), forwards
+rt_memcpy:
+        ldy #0
+        ldx rt_n+1
+        beq @rest
+@page:  lda (zp_ptr0),y
+        sta (zp_ptr1),y
+        iny
+        bne @page
+        inc zp_ptr0+1
+        inc zp_ptr1+1
+        dex
+        bne @page
+@rest:  ldx rt_n
+        beq @done
+@byte:  lda (zp_ptr0),y
+        sta (zp_ptr1),y
+        iny
+        dex
+        bne @byte
+@done:  rts
+
+; rt_memzero: clear rt_n bytes at (zp_ptr1)
+rt_memzero:
+        lda #0
+        ldy #0
+        ldx rt_n+1
+        beq @rest
+@page:  sta (zp_ptr1),y
+        iny
+        bne @page
+        inc zp_ptr1+1
+        dex
+        bne @page
+@rest:  ldx rt_n
+        beq @done
+@byte:  sta (zp_ptr1),y
+        iny
+        dex
+        bne @byte
+@done:  rts
+
+; rt_streq: A = 1 if the strings (zp_ptr0, rt_a) and (zp_ptr1, rt_b) are equal
+rt_streq:
+        lda rt_a
+        cmp rt_b
+        bne @ne
+        lda rt_a+1
+        cmp rt_b+1
+        bne @ne
+        ldy #0
+        ldx rt_a+1
+        beq @tail
+@page:  lda (zp_ptr0),y
+        cmp (zp_ptr1),y
+        bne @ne
+        iny
+        bne @page
+        inc zp_ptr0+1
+        inc zp_ptr1+1
+        dex
+        bne @page
+@tail:  ldx rt_a
+        beq @eq
+@byte:  lda (zp_ptr0),y
+        cmp (zp_ptr1),y
+        bne @ne
+        iny
+        dex
+        bne @byte
+@eq:    lda #1
+        rts
+@ne:    lda #0
+        rts
+
+; rt_print_str: print rt_n bytes at (zp_ptr0) with CHROUT
+rt_print_str:
+@loop:  lda rt_n
+        ora rt_n+1
+        beq @done
+        ldy #0
+        lda (zp_ptr0),y
+        jsr $ffd2
+        inc zp_ptr0
+        bne @nc
+        inc zp_ptr0+1
+@nc:    lda rt_n
+        bne @dl
+        dec rt_n+1
+@dl:    dec rt_n
+        jmp @loop
+@done:  rts
+
+; rt_print_bool: print TRUE or FALSE for A
+rt_print_bool:
+        ldx #0
+        cmp #0
+        beq @p
+        ldx #6
+@p:     lda rt_bool_text,x
+        beq @done
+        jsr $ffd2
+        inx
+        bne @p
+@done:  rts
+rt_bool_text:
+        .byte $46, $41, $4c, $53, $45, 0, $54, $52, $55, $45, 0
+
+; rt_print_i32 / rt_print_u32: print rt_a in decimal
+rt_print_i32:
+        bit rt_a+3
+        bpl rt_print_u32
+        ldx #rt_a
+        jsr rt_neg32
+        lda #$2d
+        jsr $ffd2
+rt_print_u32:
+        lda #0
+        sta rt_n
+@div:   lda #10
+        sta rt_b
+        lda #0
+        sta rt_b+1
+        sta rt_b+2
+        sta rt_b+3
+        jsr rt_divu32
+        lda rt_r
+        ora #$30
+        pha
+        inc rt_n
+        lda rt_a
+        ora rt_a+1
+        ora rt_a+2
+        ora rt_a+3
+        bne @div
+@out:   pla
+        jsr $ffd2
+        dec rt_n
+        bne @out
+        rts

@@ -1,0 +1,87 @@
+; c64_go c64/kernal: KERNAL wrappers
+kernal__Chrout = $ffd2
+kernal__Chrin  = $ffcf
+kernal__Getin  = $ffe4
+kernal__Scnkey = $ff9f
+kernal__Setlfs = $ffba
+kernal__Close  = $ffc3
+kernal__Clrchn = $ffcc
+kernal__Clall  = $ffe7
+kernal__Readst = $ffb7
+kernal__Rdtim  = $ffde
+kernal__Settim = $ffdb
+
+kernal__Stop:
+        jsr $ffe1
+        beq @stop
+        lda #0
+        rts
+@stop:  lda #1
+        rts
+
+; A = row, X = col
+kernal__Plot:
+        pha
+        txa
+        tay
+        pla
+        tax
+        clc
+        jmp $fff0
+
+; returns A = row, X = col
+kernal__Cursor:
+        sec
+        jsr $fff0
+        txa
+        pha
+        tya
+        tax
+        pla
+        rts
+
+kernal__Setnam:
+        lda kernal__Setnam__args+2
+        ldx kernal__Setnam__args
+        ldy kernal__Setnam__args+1
+        jmp $ffbd
+
+kernal__Open:
+        jsr $ffc0
+        bcs @err
+        lda #0
+@err:   rts
+
+kernal__Chkin:
+        tax
+        jsr $ffc6
+        bcs @err
+        lda #0
+@err:   rts
+
+kernal__Chkout:
+        tax
+        jsr $ffc9
+        bcs @err
+        lda #0
+@err:   rts
+
+; A = verify, X/Y = address; returns A = error, X/Y = end address
+kernal__Load:
+        jsr $ffd5
+        bcs @err
+        lda #0
+@err:   rts
+
+kernal__Save:
+        lda kernal__Save__args
+        sta zp_ptr1
+        lda kernal__Save__args+1
+        sta zp_ptr1+1
+        lda #zp_ptr1
+        ldx kernal__Save__args+2
+        ldy kernal__Save__args+3
+        jsr $ffd8
+        bcs @err
+        lda #0
+@err:   rts
