@@ -1,0 +1,6 @@
+; c64/g3d/fastlines: a program that calls fastlines.Use has the longer and
+; faster code for the flat lines of c64/g3d (see c64/g3d/g3d_line.rat).
+; This file comes before those of c64/g3d, which imports the package.
+G3D_FAST = 1
+fastlines__Use:
+        rts

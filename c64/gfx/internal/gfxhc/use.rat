@@ -1,0 +1,10 @@
+; c64/gfx: a program that calls gfx.HiresChars has the hires routines and
+; the character set (see gfx.rat).
+GFX_USE_HC = 1
+gfxhc__Use:
+        rts
+;;;
+; A program that has the multicolour routines too refers to this name
+; (c64/gfx/internal/gfxmb, gfxmc) and so gets the vectors to the routines
+; of both modes (gfx.rat).
+gfxhc_both = gft_dual

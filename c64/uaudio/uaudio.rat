@@ -1,0 +1,63 @@
+; c64_go c64/uaudio: the Ultimate Audio sampler at $DF20. Each voice has
+; 32 write-only registers; numbers of more than one byte have the high
+; byte first.
+
+;;;
+; func Present() bool: the version register reads $10
+uaudio__Present:
+        lda $df21
+        cmp #$10
+        bne @no
+        lda $df23
+        cmp #$10
+        bne @no
+        lda #1
+        rts
+@no:    lda #0
+        rts
+
+;;;
+; func Finished() byte
+uaudio__Finished:
+        lda $df20
+        rts
+
+;;;
+; X = the first register of voice A (0-6; more is 6), plus rt_t
+uaudio_reg:
+        cmp #7
+        bcc @ok
+        lda #6
+@ok:    asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        ora rt_t
+        tax
+        rts
+
+;;;
+; func set1(voice, reg, value byte): one register of a voice
+uaudio__set1:
+        stx rt_t
+        jsr uaudio_reg
+        tya
+        sta $df20,x
+        rts
+
+;;;
+; func set(voice, reg byte, value uint32, bytes byte): the lowest `bytes`
+; bytes of value into the registers from reg on, high byte first.
+uaudio__set:
+        lda uaudio__set__args+1
+        sta rt_t
+        lda uaudio__set__args
+        jsr uaudio_reg
+        ldy uaudio__set__args+6
+@byte:  lda uaudio__set__args+1,y
+        sta $df20,x
+        inx
+        dey
+        bne @byte
+        rts

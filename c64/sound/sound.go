@@ -6,7 +6,12 @@
 //	sound.NoteOn(0, sound.C4, sound.Pulse)
 //
 // The SID registers are write-only, so the package keeps copies of the
-// control and volume registers.
+// control and volume registers. Voices are numbered 0-2. The routines
+// that write the registers of a voice are assembly (sound.rat).
+//
+// NoteOn looks the frequency of a note up in a table of all 96 notes
+// (192 bytes). A program that knows its notes when it is written can use
+// Tone with the constants FreqC3...FreqC5 and does without the table.
 package sound
 
 import "github.com/guidobonerz/c64_go/c64/hw"
@@ -80,6 +85,35 @@ const (
 	C5
 )
 
+// Frequencies (PAL register values) of the notes C3...C5, for Tone.
+const (
+	FreqC3  = 2228
+	FreqCs3 = 2360
+	FreqD3  = 2500
+	FreqDs3 = 2649
+	FreqE3  = 2807
+	FreqF3  = 2973
+	FreqFs3 = 3150
+	FreqG3  = 3338
+	FreqGs3 = 3536
+	FreqA3  = 3746
+	FreqAs3 = 3969
+	FreqB3  = 4205
+	FreqC4  = 4455
+	FreqCs4 = 4720
+	FreqD4  = 5001
+	FreqDs4 = 5298
+	FreqE4  = 5613
+	FreqF4  = 5947
+	FreqFs4 = 6300
+	FreqG4  = 6675
+	FreqGs4 = 7072
+	FreqA4  = 7493
+	FreqAs4 = 7938
+	FreqB4  = 8410
+	FreqC5  = 8910
+)
+
 // Frequencies (PAL register values) of the notes C0..B7.
 var noteFreq = [96]uint16{
 	278, 295, 313, 331, 351, 372, 394, 417, 442, 468, 496, 526,
@@ -93,9 +127,12 @@ var noteFreq = [96]uint16{
 }
 
 var (
-	control [3]byte
-	modeVol byte
+	control [3]byte // copies of the control registers (also used by sound.rat)
+	modeVol byte    // copy of $D418
 )
+
+// Pitch returns the note semitone (0 = C ... 11 = B) of octave (0-7).
+func Pitch(octave, semitone byte) byte { return octave*12 + semitone }
 
 // NoteFreq returns the SID frequency of a note (0-95).
 func NoteFreq(note byte) uint16 {
@@ -105,54 +142,14 @@ func NoteFreq(note byte) uint16 {
 	return noteFreq[note]
 }
 
-// Reset silences the SID.
-func Reset() {
-	for v := byte(0); v < 3; v++ {
-		hw.SID.Voice[v].Control = 0
-		hw.SID.Voice[v].AD = 0
-		hw.SID.Voice[v].SR = 0
-		control[v] = 0
-	}
-	modeVol = 0
-	hw.SID.ModeVolume = 0
-	hw.SID.Resonance = 0
-}
-
 // Volume sets the main volume (0-15).
 func Volume(v byte) {
 	modeVol = modeVol&0xf0 | v&15
 	hw.SID.ModeVolume = modeVol
 }
 
-// Freq sets the frequency register of a voice (0-2).
-func Freq(voice byte, f uint16) { hw.SID.Voice[voice].Freq = f }
-
-// PulseWidth sets the pulse width (0-4095) of a voice.
-func PulseWidth(voice byte, w uint16) { hw.SID.Voice[voice].Pulse = w }
-
-// ADSR sets the envelope of a voice (each 0-15).
-func ADSR(voice, attack, decay, sustain, release byte) {
-	hw.SID.Voice[voice].AD = attack<<4 | decay&15
-	hw.SID.Voice[voice].SR = sustain<<4 | release&15
-}
-
-// Play starts a voice with the waveform at its current frequency.
-func Play(voice, wave byte) {
-	control[voice] = wave | Gate
-	hw.SID.Voice[voice].Control = control[voice]
-}
-
 // NoteOn plays a note (0-95) with a waveform.
-func NoteOn(voice, note, wave byte) {
-	hw.SID.Voice[voice].Freq = NoteFreq(note)
-	Play(voice, wave)
-}
-
-// NoteOff starts the release of a voice.
-func NoteOff(voice byte) {
-	control[voice] &^= Gate
-	hw.SID.Voice[voice].Control = control[voice]
-}
+func NoteOn(voice, note, wave byte) { Tone(voice, NoteFreq(note), wave) }
 
 // Filter sets cutoff (0-2047), resonance (0-15), the voices to filter
 // (FilterVoice1|...) and the mode (LowPass, BandPass, HighPass).

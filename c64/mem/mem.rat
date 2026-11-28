@@ -1,4 +1,5 @@
 ; c64_go c64/mem
+;;;
 mem__Copy:
         lda mem__Copy__args
         sta zp_ptr1
@@ -14,6 +15,7 @@ mem__Copy:
         sta rt_n+1
         jmp rt_memcpy
 
+;;;
 mem__Fill:
         lda mem__Fill__args
         sta zp_ptr1

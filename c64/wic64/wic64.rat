@@ -1,0 +1,217 @@
+; c64_go c64/wic64: the WiC64 on the user port.
+;
+; The WiC64 is on port B of CIA 2 ($DD01, direction $DD03). PA2 ($DD00
+; bit 2) says who sends: high the C64, low the WiC64. Every access to
+; $DD01 pulses PC2, which tells the WiC64 that a byte was written or
+; taken; it answers on FLAG2, which sets bit 4 of $DD0D (reading $DD0D
+; clears it).
+;
+; A request is "R", the command, the length of the payload (low, high)
+; and the payload. The response is a status byte (0 = ok), the length of
+; the data (low, high) and the data; wic64__left counts what has not been
+; read of it.
+;
+; rt_t: how long to wait, rt_t+1: the countdown of that; rt_n: the bytes
+; read; rt_r: bit 7 if the payload is text.
+
+;;;
+; Waits for the handshake of the WiC64; the carry is set if it does not
+; come within rt_t units of about 0.85 seconds.
+wic64_wait:
+        lda rt_t
+        sta rt_t+1
+        ldx #0
+        ldy #0
+@wait:  lda $dd0d
+        and #$10
+        bne @ok
+        dex
+        bne @wait
+        dey
+        bne @wait
+        dec rt_t+1
+        bne @wait
+        sec
+        rts
+@ok:    clc
+        rts
+
+;;;
+; Receives a byte in A; the carry is set on a time-out.
+wic64_get:
+        jsr wic64_wait
+        bcs @out
+        lda $dd01
+@out:   rts
+
+;;;
+; func requestString(command byte, s string) byte: request with the text
+; s as the payload, converted to ASCII
+; func request(command byte, payload []byte) byte: sends a request and
+; receives the head of the response. Returns the status, or $ff if the
+; WiC64 does not answer (wic64__wait: how long the answer may take, in
+; units of 0.85 s). The length of the data is then in wic64__left.
+; (a string and a slice both start with the pointer and the length)
+wic64__requestString:
+        ldx #4
+@copy:  lda wic64__requestString__args,x
+        sta wic64__request__args,x
+        dex
+        bpl @copy
+        lda #$80
+        .byte $2c               ; BIT: skips the LDA
+wic64__request:
+        lda #0
+        sta rt_r
+        lda #$ff
+        sta $dd03               ; port B: output
+        lda $dd02
+        ora #$04
+        sta $dd02               ; PA2: output
+        lda $dd00
+        ora #$04
+        sta $dd00               ; PA2 high: the C64 sends
+        lda $dd0d
+        lda #1
+        sta rt_t
+        lda #$52                ; "R"
+        jsr @send
+        bcs @fail
+        lda wic64__request__args
+        jsr @send
+        bcs @fail
+        lda wic64__request__args+3
+        jsr @send
+        bcs @fail
+        lda wic64__request__args+4
+        jsr @send
+        bcc @head
+@failed:
+        pla
+@fail:  lda #0
+        sta wic64__left
+        sta wic64__left+1
+        lda #$ff
+        rts
+@head:  lda wic64__request__args+1
+        sta zp_ptr0
+        lda wic64__request__args+2
+        sta zp_ptr0+1
+@byte:  lda wic64__request__args+3
+        bne @count
+        lda wic64__request__args+4
+        beq @sent
+        dec wic64__request__args+4
+@count: dec wic64__request__args+3
+        ldy #0
+        lda (zp_ptr0),y
+        bit rt_r
+        bpl @raw
+        cmp #$a4                ; PETSCII to ASCII: the underscore,
+        bne @low
+        lda #$5f
+@low:   cmp #$41                ; unshifted letters are small letters,
+        bcc @raw
+        cmp #$5b
+        bcs @high
+        ora #$20
+@high:  cmp #$c1                ; shifted letters are capitals
+        bcc @raw
+        cmp #$db
+        bcs @raw
+        and #$7f
+@raw:   jsr @send
+        bcs @fail
+        inc zp_ptr0
+        bne @byte
+        inc zp_ptr0+1
+        bne @byte
+@sent:  lda #0
+        sta $dd03               ; port B: input
+        lda $dd00
+        and #$fb
+        sta $dd00               ; PA2 low: the WiC64 sends
+        lda wic64__wait
+        sta rt_t
+        jsr wic64_get           ; the status, when the answer is ready
+        bcs @fail
+        pha
+        lda #1
+        sta rt_t
+        jsr wic64_get
+        bcs @failed
+        sta wic64__left
+        jsr wic64_get
+        bcs @failed
+        sta wic64__left+1
+        pla
+        rts
+@send:  sta $dd01
+        jmp wic64_wait
+
+;;;
+; func readText(buf []byte) uint16: Read for a response that is text
+; ending with a zero byte, which does not count.
+wic64__readText:
+        ldx #3
+@copy:  lda wic64__readText__args,x
+        sta wic64__Read__args,x
+        dex
+        bpl @copy
+        jsr wic64__Read         ; rt_n: the bytes; zp_ptr1 is behind the last
+        ora rt_n+1
+        beq @len
+        lda zp_ptr1
+        bne @low
+        dec zp_ptr1+1
+@low:   dec zp_ptr1
+        ldy #0
+        lda (zp_ptr1),y
+        bne @len
+        lda rt_n
+        bne @less
+        dec rt_n+1
+@less:  dec rt_n
+@len:   lda rt_n
+        ldx rt_n+1
+        rts
+
+;;;
+; func Read(buf []byte) uint16: the next bytes of the response, at most
+; len(buf); returns how many.
+wic64__Read:
+        lda wic64__Read__args
+        sta zp_ptr1
+        lda wic64__Read__args+1
+        sta zp_ptr1+1
+        lda #0
+        sta rt_n
+        sta rt_n+1
+        lda #2
+        sta rt_t
+@loop:  lda wic64__left
+        ora wic64__left+1
+        beq @done
+        lda rt_n
+        cmp wic64__Read__args+2
+        lda rt_n+1
+        sbc wic64__Read__args+3
+        bcs @done
+        jsr wic64_get
+        bcs @done
+        ldy #0
+        sta (zp_ptr1),y
+        inc zp_ptr1
+        bne @same
+        inc zp_ptr1+1
+@same:  inc rt_n
+        bne @left
+        inc rt_n+1
+@left:  lda wic64__left
+        bne @low
+        dec wic64__left+1
+@low:   dec wic64__left
+        jmp @loop
+@done:  lda rt_n
+        ldx rt_n+1
+        rts

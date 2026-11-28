@@ -1,0 +1,466 @@
+; c64_go c64/dos: file names, files, the directory and the drive status.
+;
+; A file (dos.go: File) is two bytes: the logical file number and 1 once
+; its end was reached. zp_ptr0 points to it in the routines below; the
+; KERNAL leaves the pointers and the runtime registers alone.
+
+;;;
+; func push(s string): appends s to the name that send uses (dos__name,
+; its length in dos__nameLen). What does not fit in 40 bytes is left out.
+dos__push:
+        lda dos__push__args
+        sta zp_ptr1
+        lda dos__push__args+1
+        sta zp_ptr1+1
+        ldy #0
+        ldx dos__nameLen
+@loop:  cpy dos__push__args+2
+        beq @done
+        cpx #40
+        bcs @done
+        lda (zp_ptr1),y
+        sta dos__name,x
+        inx
+        iny
+        bne @loop
+@done:  stx dos__nameLen
+        rts
+
+;;;
+; func send(dev byte) byte: sends the name to the command channel of a
+; drive and empties it.
+dos__send:
+        pha
+        lda dos__nameLen
+        ldx #<dos__name
+        ldy #>dos__name
+        jsr $ffbd               ; SETNAM
+        lda #0
+        sta dos__nameLen
+        pla
+        bpl dos_cmd             ; always: device numbers are below 128
+
+; func Command(dev byte, cmd string) byte
+dos__Command:
+        lda dos__Command__args+3
+        ldx dos__Command__args+1
+        ldy dos__Command__args+2
+        jsr $ffbd               ; SETNAM
+        lda dos__Command__args
+; OPEN 15,A,15 with the name that was set, CLOSE 15; returns the error
+dos_cmd:
+        tax
+        lda #15
+        tay
+        jsr $ffba               ; SETLFS
+        jsr $ffc0               ; OPEN
+        bcs @err
+        lda #0
+@err:   pha
+        lda #15
+        jsr $ffc3               ; CLOSE
+        pla
+        rts
+
+;;;
+; func Open(lfn, dev, sa byte, name string) (File, byte): opens a file;
+; if that fails it is closed again.
+dos__Open:
+        lda dos__Open__args+5
+        ldx dos__Open__args+3
+        ldy dos__Open__args+4
+        jsr $ffbd               ; SETNAM
+        lda dos__Open__args
+        ldx dos__Open__args+1
+        ldy dos__Open__args+2
+; A, X, Y for SETLFS, with the name that was set: returns the file in A
+; and X (the number, and 0: not at its end) and the error in Y
+dos_open:
+        sta rt_t
+        jsr $ffba               ; SETLFS
+        jsr $ffc0               ; OPEN
+        bcs @err
+        lda #0
+        beq @ok
+@err:   pha
+        lda rt_t
+        jsr $ffc3               ; CLOSE
+        pla
+@ok:    tay
+        lda rt_t
+        ldx #0
+        rts
+
+;;;
+; Makes the file at zp_ptr0 the input channel. Carry set if it is at its
+; end or cannot be read.
+dos_in:
+        ldy #1
+        lda (zp_ptr0),y
+        cmp #1
+        bcs @no
+        dey
+        lda (zp_ptr0),y
+        tax
+        jmp $ffc6               ; CHKIN
+@no:    rts
+
+;;;
+; One byte from the input channel for the file at zp_ptr0: A = 1 and the
+; byte in zp_ptr1, or A = 0 (and 0 in zp_ptr1) at the end of the file or
+; on an error. Any status marks the file as ended; with only the
+; end-of-file bit the byte still counts.
+dos_rd:
+        ldy #1
+        lda (zp_ptr0),y
+        bne @none
+        jsr $ffcf               ; CHRIN
+        sta zp_ptr1
+        jsr $ffb7               ; READST
+        tax
+        beq @ok
+        ldy #1
+        tya
+        sta (zp_ptr0),y
+        txa
+        and #$bf
+        bne @none
+@ok:    lda #1
+        rts
+@none:  lda #0
+        sta zp_ptr1
+        rts
+
+;;;
+; func (f *File) Get() (b byte, ok bool)
+dos__File__Get:
+        sta zp_ptr0
+        stx zp_ptr0+1
+        jsr dos_in
+        bcs @none
+        jsr dos_rd
+        pha
+        jsr $ffcc               ; CLRCHN
+        pla
+        tax
+        lda zp_ptr1
+        rts
+@none:  lda #0
+        tax
+        rts
+
+;;;
+; func (f *File) Read(buf []byte) uint16: up to len(buf) bytes, without
+; changing the channel for every byte.
+dos__File__Read:
+        lda dos__File__Read__args
+        sta zp_ptr0
+        lda dos__File__Read__args+1
+        sta zp_ptr0+1
+        lda #0
+        sta rt_t
+        sta rt_t+1
+        jsr dos_in
+        bcs @end
+        lda dos__File__Read__args+2
+        sta zp_ptr2
+        lda dos__File__Read__args+3
+        sta zp_ptr2+1
+@loop:  lda rt_t
+        cmp dos__File__Read__args+4
+        lda rt_t+1
+        sbc dos__File__Read__args+5
+        bcs @done
+        jsr dos_rd
+        beq @done
+        ldy #0
+        lda zp_ptr1
+        sta (zp_ptr2),y
+        inc zp_ptr2
+        bne @count
+        inc zp_ptr2+1
+@count: inc rt_t
+        bne @loop
+        inc rt_t+1
+        bne @loop
+@done:  jsr $ffcc               ; CLRCHN
+@end:   lda rt_t
+        ldx rt_t+1
+        rts
+
+;;;
+; func (f *File) WriteString(s string) byte
+; func (f *File) Write(data []byte) byte
+; (a string and a slice both start with the pointer and the length)
+dos__File__WriteString:
+        ldy #5
+@copy:  lda dos__File__WriteString__args,y
+        sta dos__File__Write__args,y
+        dey
+        bpl @copy
+dos__File__Write:
+        lda dos__File__Write__args
+        sta zp_ptr2
+        lda dos__File__Write__args+1
+        sta zp_ptr2+1
+        ldy #0
+        lda (zp_ptr2),y
+        tax
+        jsr $ffc9               ; CHKOUT
+        bcs @err
+        lda dos__File__Write__args+2
+        sta zp_ptr2
+        lda dos__File__Write__args+3
+        sta zp_ptr2+1
+@loop:  lda dos__File__Write__args+4
+        bne @some
+        lda dos__File__Write__args+5
+        beq @done
+        dec dos__File__Write__args+5
+@some:  dec dos__File__Write__args+4
+        ldy #0
+        lda (zp_ptr2),y
+        jsr $ffd2               ; CHROUT
+        inc zp_ptr2
+        bne @loop
+        inc zp_ptr2+1
+        bne @loop
+@done:  jsr $ffcc               ; CLRCHN
+        lda #0
+@err:   rts
+
+;;;
+; Parses one BASIC line of the directory listing of the file at zp_ptr0
+; into the entry at zp_ptr2 (dos.go: DirEntry: blocks at 0, name at 2,
+; its length at 18, type at 19), with one change of the channel. The
+; entry is empty (zeros, the type three spaces) where the line says
+; nothing. A = 1 if there was a line, 0 at the end of the listing.
+;
+; rt_t: the low byte of the link, then 0 before the name, 1 in it, 2 after
+; it; rt_t+1: the characters of the type.
+dos_line:
+        ldy #21
+@init:  lda #$20
+        cpy #19
+        bcs @set
+        lda #0
+@set:   sta (zp_ptr2),y
+        dey
+        bpl @init
+        jsr dos_in
+        bcs @fail
+        jsr @parse
+        pha
+        jsr $ffcc               ; CLRCHN
+        pla
+        rts
+@fail:  lda #0
+        rts
+@parse: jsr dos_rd              ; the link to the next line: 0 at the end
+        beq @no
+        lda zp_ptr1
+        sta rt_t
+        jsr dos_rd
+        beq @no
+        lda zp_ptr1
+        ora rt_t
+        beq @no
+        jsr dos_rd              ; the line number: the blocks
+        lda zp_ptr1
+        ldy #0
+        sta (zp_ptr2),y
+        jsr dos_rd
+        lda zp_ptr1
+        ldy #1
+        sta (zp_ptr2),y
+        lda #0
+        sta rt_t
+        sta rt_t+1
+@next:  jsr dos_rd
+        beq @yes
+        ldx zp_ptr1
+        beq @yes                ; the end of the line
+        cpx #$22
+        bne @char
+        inc rt_t
+        bne @next
+@char:  ldy rt_t
+        dey
+        bne @kind
+        ldy #18                 ; in the name: up to 16 characters
+        lda (zp_ptr2),y
+        cmp #16
+        bcs @next
+        adc #1
+        sta (zp_ptr2),y
+        adc #1
+@store: tay
+        txa
+        sta (zp_ptr2),y
+        bne @next
+@kind:  dey
+        bne @next
+        cpx #$20                ; after the name: three that are no spaces
+        beq @next
+        lda rt_t+1
+        cmp #3
+        bcs @next
+        inc rt_t+1
+        adc #19
+        bne @store
+@yes:   lda #1
+        rts
+@no:    lda #0
+        rts
+
+;;;
+; func OpenDir(lfn, dev byte) (*Dir, byte): opens "$" and reads the
+; header line into the directory (dos.go: Dir: the file at 0, the header
+; at 2, the free blocks at 24, done at 26).
+dos__OpenDir:
+        sta dos__dirState
+        stx dos__dirState+1     ; the device, for now
+        lda #1
+        ldx #<@name
+        ldy #>@name
+        jsr $ffbd               ; SETNAM
+        ldy #0
+        sty dos__dirState+24
+        sty dos__dirState+25
+        sty dos__dirState+26
+        lda dos__dirState
+        ldx dos__dirState+1
+        sty dos__dirState+1
+        jsr dos_open
+        tya
+        bne @err
+        jsr @get                ; the load address
+        jsr @get
+        lda #<dos__dirState
+        sta dos__Dir__Next__args
+        lda #>dos__dirState
+        sta dos__Dir__Next__args+1
+        lda #<dos__dirState+2
+        sta dos__Dir__Next__args+2
+        lda #>dos__dirState+2
+        sta dos__Dir__Next__args+3
+        jsr dos__Dir__Next
+        ldy #0
+@ret:   lda #<dos__dirState
+        ldx #>dos__dirState
+        rts
+@err:   inc dos__dirState+26
+        bne @ret
+@get:   lda #<dos__dirState
+        ldx #>dos__dirState
+        jmp dos__File__Get
+@name:  .byte $24
+
+;;;
+; func (d *Dir) Next(e *DirEntry) bool: the next line; after the last
+; file ("BLOCKS FREE") the free blocks are set and the directory is done.
+dos__Dir__Next:
+        lda dos__Dir__Next__args
+        sta zp_ptr0
+        lda dos__Dir__Next__args+1
+        sta zp_ptr0+1
+        lda dos__Dir__Next__args+2
+        sta zp_ptr2
+        lda dos__Dir__Next__args+3
+        sta zp_ptr2+1
+        ldy #26
+        lda (zp_ptr0),y
+        bne @end
+        jsr dos_line
+        beq @last
+        ldy #18
+        lda (zp_ptr2),y
+        beq @last
+        lda #1
+        rts
+@last:  ldy #0
+        lda (zp_ptr2),y
+        ldy #24
+        sta (zp_ptr0),y
+        ldy #1
+        lda (zp_ptr2),y
+        ldy #25
+        sta (zp_ptr0),y
+        lda #1
+        iny
+        sta (zp_ptr0),y
+@end:   lda #0
+        rts
+
+;;;
+; func Status(dev byte, buf []byte) (n uint16, code byte): reads the
+; status line of a drive ("00, OK,00,00") into buf, at most 255 bytes of
+; it. n is the number of bytes, code the number in its first two digits,
+; 255 if the drive does not answer.
+;
+; rt_t: the room in buf, rt_t+1: n.
+dos__Status:
+        lda #0
+        sta rt_t+1
+        jsr $ffbd               ; SETNAM: no name
+        ldx dos__Status__args
+        lda #15
+        tay
+        jsr $ffba               ; SETLFS
+        jsr $ffc0               ; OPEN
+        bcs @fail
+        ldx #15
+        jsr $ffc6               ; CHKIN
+        bcs @fail
+        lda dos__Status__args+1
+        sta zp_ptr2
+        lda dos__Status__args+2
+        sta zp_ptr2+1
+        lda dos__Status__args+3
+        ldx dos__Status__args+4
+        beq @room
+        lda #255
+@room:  sta rt_t
+@loop:  jsr $ffcf               ; CHRIN
+        sta zp_ptr1
+        jsr $ffb7               ; READST
+        sta zp_ptr1+1
+        lda zp_ptr1
+        cmp #13
+        beq @end
+        bit zp_ptr1+1
+        bmi @end                ; the drive is gone
+        ldy rt_t+1
+        cpy rt_t
+        bcs @full
+        sta (zp_ptr2),y
+        inc rt_t+1
+@full:  lda zp_ptr1+1
+        beq @loop
+@end:   jsr @close
+        ldy #0
+        lda rt_t+1
+        cmp #2
+        bcc @ret
+        lda (zp_ptr2),y         ; the first digit times ten, and the second
+        and #$0f
+        asl a
+        sta zp_ptr1
+        asl a
+        asl a
+        adc zp_ptr1
+        sta zp_ptr1
+        iny
+        lda (zp_ptr2),y
+        and #$0f
+        adc zp_ptr1
+        tay
+@ret:   lda rt_t+1
+        ldx #0
+        rts
+@fail:  jsr @close
+        ldy #255
+        bne @ret
+@close: jsr $ffcc               ; CLRCHN
+        lda #15
+        jmp $ffc3               ; CLOSE

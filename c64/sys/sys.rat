@@ -1,17 +1,61 @@
 ; c64_go c64/sys
+;;;
 sys__Exit = rt_exit
+;;;
+sys__Panic = rt_panic
 
+;;;
 sys__Sei:
         sei
         rts
 
+;;;
 sys__Cli:
         cli
         rts
 
+;;;
+; returns the status register (bit 2: interrupts were off) and disables
+; interrupts
+sys__DisableInterrupts:
+        php
+        pla
+        sei
+        rts
+
+;;;
+; A = the state from above
+sys__RestoreInterrupts:
+        and #$04
+        bne @off
+        cli
+@off:   rts
+
+;;;
 ; A/X = address, Y = value for A
 sys__Jsr:
         sta rt_jvec
         stx rt_jvec+1
         tya
         jmp (rt_jvec)
+
+;;;
+; (addr uint16, r Regs) Regs: address, A, X, Y, P; returns A, X, Y, P
+sys__Call:
+        lda sys__Call__args
+        sta rt_jvec
+        lda sys__Call__args+1
+        sta rt_jvec+1
+        lda sys__Call__args+5
+        lsr a                   ; the carry flag for the routine
+        lda sys__Call__args+2
+        ldx sys__Call__args+3
+        ldy sys__Call__args+4
+        jsr rt_jsrind
+        php
+        sta sys__Call__res
+        stx sys__Call__res+1
+        sty sys__Call__res+2
+        pla
+        sta sys__Call__res+3
+        rts

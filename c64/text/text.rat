@@ -1,0 +1,174 @@
+; c64_go c64/text: screen codes, and text and fills written straight into
+; the screen and colour memory. The package variables rowOffset (row * 40)
+; and ScreenAddr are used from here.
+
+;;;
+; PETSCII in A to a screen code. Leaves X and Y alone.
+text__ScreenCode:
+        cmp #$ff
+        bne @range
+        lda #$5e
+        rts
+@range: cmp #$20
+        bcs @r20
+        ora #$80                ; $00-$1f: + $80
+        rts
+@r20:   cmp #$40
+        bcc @done               ; $20-$3f
+        cmp #$60
+        bcs @r60
+        and #$bf                ; $40-$5f: - $40
+        rts
+@r60:   cmp #$80
+        bcs @r80
+        and #$df                ; $60-$7f: - $20
+        rts
+@r80:   cmp #$a0
+        bcs @ra0
+        ora #$40                ; $80-$9f: + $40
+        rts
+@ra0:   cmp #$c0
+        bcs @rc0
+        sbc #$3f                ; $a0-$bf: - $40 (the carry is clear)
+        rts
+@rc0:   and #$7f                ; $c0-$fe: - $80
+@done:  rts
+
+;;;
+; A = column, X = row: zp_ptr1 = the cell in the screen, zp_ptr2 = the cell
+; in the colour RAM.
+text__cell:
+        sta zp_ptr2
+        txa
+        asl a
+        tax
+        clc
+        lda text__rowOffset,x
+        adc zp_ptr2
+        sta zp_ptr2
+        lda text__rowOffset+1,x
+        adc #0
+        tay
+        clc
+        lda zp_ptr2
+        adc text__ScreenAddr
+        sta zp_ptr1
+        tya
+        adc text__ScreenAddr+1
+        sta zp_ptr1+1
+        tya
+        clc
+        adc #$d8
+        sta zp_ptr2+1
+        rts
+
+;;;
+; (col, row, code, color byte)
+text__PutChar:
+        lda text__PutChar__args
+        ldx text__PutChar__args+1
+        jsr text__cell
+        ldy #0
+        lda text__PutChar__args+2
+        sta (zp_ptr1),y
+        lda text__PutChar__args+3
+        sta (zp_ptr2),y
+        rts
+
+;;;
+; (col, row byte, codes []byte, color byte): col, row, pointer, length,
+; capacity, colour. The screen codes as they are.
+text__PutCodes:
+        ldx #5
+@copy:  lda text__PutCodes__args,x
+        sta text__PutString__args,x
+        dex
+        bpl @copy
+        lda text__PutCodes__args+8
+        sta text__PutString__args+6
+        lda #0
+        beq text__puts
+; (col, row byte, s string, color byte): col, row, pointer, length, colour.
+; PETSCII as screen codes.
+text__PutString:
+        lda #1
+text__puts:
+        sta rt_t
+        lda text__PutString__args
+        ldx text__PutString__args+1
+        jsr text__cell
+        lda text__PutString__args+2
+        sta zp_ptr0
+        lda text__PutString__args+3
+        sta zp_ptr0+1
+        ldy #0
+@loop:  lda text__PutString__args+4
+        bne @count
+        lda text__PutString__args+5
+        beq @done
+        dec text__PutString__args+5
+@count: dec text__PutString__args+4
+        lda (zp_ptr0),y
+        ldx rt_t
+        beq @raw
+        jsr text__ScreenCode
+@raw:   sta (zp_ptr1),y
+        lda text__PutString__args+6
+        sta (zp_ptr2),y
+        iny
+        bne @loop
+        inc zp_ptr0+1
+        inc zp_ptr1+1
+        inc zp_ptr2+1
+        bne @loop
+@done:  rts
+
+;;;
+; (code, color byte): the whole screen
+text__Fill:
+        sta text__FillRect__args+4
+        stx text__FillRect__args+5
+        lda #0
+        sta text__FillRect__args
+        sta text__FillRect__args+1
+        lda #40
+        sta text__FillRect__args+2
+        lda #25
+        sta text__FillRect__args+3
+; (col, row, w, h, code, color byte)
+text__FillRect:
+        lda text__FillRect__args+2
+        beq @done
+        lda text__FillRect__args+3
+        beq @done
+        lda text__FillRect__args
+        ldx text__FillRect__args+1
+        jsr text__cell
+        ldx text__FillRect__args+5
+@row:   ldy text__FillRect__args+2
+        dey
+        lda text__FillRect__args+4
+@code:  sta (zp_ptr1),y
+        dey
+        bpl @code
+        ldy text__FillRect__args+2
+        dey
+        txa
+@color: sta (zp_ptr2),y
+        dey
+        bpl @color
+        clc                     ; one line down
+        lda zp_ptr1
+        adc #40
+        sta zp_ptr1
+        bcc @c1
+        inc zp_ptr1+1
+        clc
+@c1:    lda zp_ptr2
+        adc #40
+        sta zp_ptr2
+        bcc @c2
+        inc zp_ptr2+1
+@c2:    dec text__FillRect__args+3
+        bne @row
+@done:  rts

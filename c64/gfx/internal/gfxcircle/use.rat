@@ -1,0 +1,5 @@
+; c64/gfx: a program that calls gfx.Circle has the code for circles (see
+; gfx_hires.rat).
+GFX_CIRCLE = 1
+gfxcircle__Use:
+        rts

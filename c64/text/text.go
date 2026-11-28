@@ -1,12 +1,20 @@
 // Package text works with the 40x25 character screen: printing through
 // the KERNAL (with the cursor), writing screen codes and colours directly,
 // colours, scrolling and character sets.
+//
+// String literals are PETSCII already (the compiler converts them), so
+// Print sends them as they are and PutString only turns PETSCII into
+// screen codes. The routines that write into the screen and colour memory
+// are assembly (text.rat).
 package text
 
 import (
+	"unsafe"
+
 	"github.com/guidobonerz/c64_go/c64/hw"
 	"github.com/guidobonerz/c64_go/c64/kernal"
 	"github.com/guidobonerz/c64_go/c64/mem"
+	"github.com/guidobonerz/c64_go/c64/sys"
 )
 
 // Screen size.
@@ -20,7 +28,7 @@ var ScreenAddr uintptr = 0x0400
 
 const colorAddr = 0xd800
 
-// rowOffset is row*40.
+// rowOffset is row*40 (also used by text.rat).
 var rowOffset = [Height]uint16{
 	0, 40, 80, 120, 160, 200, 240, 280, 320, 360,
 	400, 440, 480, 520, 560, 600, 640, 680, 720, 760,
@@ -30,41 +38,27 @@ var rowOffset = [Height]uint16{
 // colorCodes are the PETSCII codes that select the 16 colours in Chrout.
 var colorCodes = [16]byte{144, 5, 28, 159, 156, 30, 31, 158, 129, 149, 150, 151, 152, 153, 154, 155}
 
+// lower is set while the lower/upper case character set is selected.
+var lower bool
+
 // Print writes s at the cursor (PETSCII, through the KERNAL).
-func Print(s string) { kernal.Print(s) }
+func Print(s string) { print(s) }
 
 // Println writes s and a line break.
 func Println(s string) {
-	kernal.Print(s)
+	print(s)
 	kernal.Chrout(kernal.Return)
 }
 
+// PrintBytes writes PETSCII bytes at the cursor, for example a file name
+// read from disk.
+func PrintBytes(b []byte) { print(string(b)) }
+
 // PrintUint writes n in decimal.
-func PrintUint(n uint16) {
-	var buf [5]byte
-	i := 5
-	for {
-		i--
-		buf[i] = byte(n%10) + '0'
-		n /= 10
-		if n == 0 {
-			break
-		}
-	}
-	for ; i < 5; i++ {
-		kernal.Chrout(buf[i])
-	}
-}
+func PrintUint(n uint16) { print(n) }
 
 // PrintInt writes n in decimal.
-func PrintInt(n int16) {
-	if n < 0 {
-		kernal.Chrout('-')
-		PrintUint(uint16(-n))
-		return
-	}
-	PrintUint(uint16(n))
-}
+func PrintInt(n int16) { print(n) }
 
 const hexDigits = "0123456789ABCDEF"
 
@@ -91,70 +85,56 @@ func Colors(border, background byte) {
 }
 
 // Lowercase switches to the lower/upper case character set.
-func Lowercase() { kernal.Chrout(kernal.Lowercase) }
+func Lowercase() {
+	lower = true
+	kernal.Chrout(kernal.Lowercase)
+}
 
 // Uppercase switches to the upper case/graphics character set.
-func Uppercase() { kernal.Chrout(kernal.Uppercase) }
+func Uppercase() {
+	lower = false
+	kernal.Chrout(kernal.Uppercase)
+}
 
-// ScreenCode converts a PETSCII character to a screen code.
-func ScreenCode(c byte) byte {
-	switch {
-	case c < 0x20:
-		return c + 0x80
-	case c < 0x40:
-		return c
-	case c < 0x60:
-		return c - 0x40
-	case c < 0x80:
-		return c - 0x20
-	case c < 0xa0:
-		return c + 0x40
-	case c < 0xc0:
-		return c - 0x40
-	case c == 0xff:
-		return 0x5e
+// IsLowercase reports whether the lower/upper case character set is
+// selected (see Lowercase).
+func IsLowercase() bool { return lower }
+
+// Petscii converts an ASCII character (from a file or a network, not from
+// a string literal: those are PETSCII already) to PETSCII for the current
+// character set.
+func Petscii(c byte) byte {
+	if c == 10 {
+		return kernal.Return
 	}
-	return c - 0x80
+	if c >= 0x61 && c <= 0x7a {
+		return c - 0x20
+	}
+	if lower && c >= 0x41 && c <= 0x5a {
+		return c + 0x80
+	}
+	return c
+}
+
+// ScreenCodes converts the PETSCII string s to screen codes in dst and
+// returns the number of bytes written (the shorter of the two lengths, at
+// most 255). Convert a text once and write it with PutCodes when
+// PutString would convert it again and again.
+func ScreenCodes(dst []byte, s string) byte {
+	n := byte(len(s))
+	if len(dst) < len(s) {
+		n = byte(len(dst))
+	}
+	for i := byte(0); i < n; i++ {
+		dst[i] = ScreenCode(s[i])
+	}
+	return n
 }
 
 // Offset returns the screen offset of a position.
 func Offset(col, row byte) uint16 { return rowOffset[row] + uint16(col) }
 
-// PutChar writes a screen code and its colour.
-func PutChar(col, row, code, color byte) {
-	off := uintptr(rowOffset[row] + uint16(col))
-	mem.Poke(ScreenAddr+off, code)
-	mem.Poke(colorAddr+off, color)
-}
-
-// PutString writes s (PETSCII) at a position with a colour, without
-// moving the cursor.
-func PutString(col, row byte, s string, color byte) {
-	off := uintptr(rowOffset[row] + uint16(col))
-	scr := mem.Bytes(ScreenAddr+off, uint16(len(s)))
-	col_ := mem.Bytes(colorAddr+off, uint16(len(s)))
-	for i := 0; i < len(s); i++ {
-		scr[i] = ScreenCode(s[i])
-		col_[i] = color
-	}
-}
-
-// Fill fills the whole screen with a screen code and colour.
-func Fill(code, color byte) {
-	mem.Fill(ScreenAddr, 1000, code)
-	mem.Fill(colorAddr, 1000, color)
-}
-
-// FillRect fills a rectangle with a screen code and colour.
-func FillRect(col, row, w, h, code, color byte) {
-	for y := row; y < row+h; y++ {
-		off := uintptr(rowOffset[y] + uint16(col))
-		mem.Fill(ScreenAddr+off, uint16(w), code)
-		mem.Fill(colorAddr+off, uint16(w), color)
-	}
-}
-
-// ScrollUp moves the screen up one line and clears the last line.
+// ScrollUp moves the screen up one line and fills the last line.
 func ScrollUp(fill, color byte) {
 	mem.Copy(ScreenAddr, ScreenAddr+Width, 960)
 	mem.Copy(colorAddr, colorAddr+Width, 960)
@@ -175,4 +155,28 @@ func SetScreenAddr(addr uintptr) {
 // the VIC bank; $1000 and $1800 are the ROM sets in banks 0 and 2).
 func SetCharset(addr uintptr) {
 	hw.VIC.Memory = hw.VIC.Memory&0xf1 | byte((addr&0x3800)>>10)
+}
+
+// CopyCharROM copies a character set of the ROM (2048 bytes: 256
+// characters of 8 bytes) to dst: the upper case/graphics set, or with
+// lowercase the lower/upper case set. Change characters there with
+// DefineChar and select the copy with SetCharset. Interrupts are off
+// while it copies.
+func CopyCharROM(dst uintptr, lowercase bool) {
+	src := uintptr(0xd000)
+	if lowercase {
+		src = 0xd800
+	}
+	state := sys.DisableInterrupts()
+	port := hw.CPUPort
+	hw.CPUPort = port &^ 4 // the character ROM in place of the I/O area
+	mem.Copy(dst, src, 2048)
+	hw.CPUPort = port
+	sys.RestoreInterrupts(state)
+}
+
+// DefineChar copies the 8 bytes of one character (one byte per pixel row,
+// the top row first) into the character set at charset.
+func DefineChar(charset uintptr, code byte, rows *[8]byte) {
+	mem.Copy(charset+uintptr(code)*8, uintptr(unsafe.Pointer(rows)), 8)
 }

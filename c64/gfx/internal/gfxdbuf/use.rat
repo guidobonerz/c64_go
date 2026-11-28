@@ -1,0 +1,5 @@
+; c64/gfx: a program that calls gfx.DoubleBuffer has the code for two
+; bitmaps (see gfx.rat).
+GFX_DOUBLE = 1
+gfxdbuf__Use:
+        rts

@@ -654,9 +654,15 @@ impl Parser {
                 let label = if let Tok::Ident(_) = self.tok() { Some(self.ident()?) } else { None };
                 Ok(Stmt::Branch { kind, label, pos })
             }
-            Tok::Go | Tok::Defer | Tok::Select => {
+            Tok::Go => {
+                self.next();
+                match self.simple_stmt(false)?.0 {
+                    Stmt::Expr(call) if matches!(strip(&call).kind, ExprKind::Call { .. }) => Ok(Stmt::Go { call, pos }),
+                    _ => Err(Error::new(pos, "go needs a function call")),
+                }
+            }
+            Tok::Defer | Tok::Select => {
                 let what = match self.tok() {
-                    Tok::Go => "goroutines are",
                     Tok::Defer => "defer is",
                     _ => "select is",
                 };
@@ -1092,6 +1098,8 @@ fn is_type_name(x: &Expr) -> bool {
     match &x.kind {
         ExprKind::Ident(_) => true,
         ExprKind::Selector(b, _) => matches!(b.kind, ExprKind::Ident(_)),
+        // a[i] { in a control clause is an index, not a generic type's literal
+        ExprKind::Index(b, _) => is_type_name(b),
         _ => false,
     }
 }
@@ -1180,5 +1188,12 @@ fn renumber(e: &mut Expr) {
             renumber(elem);
         }
         _ => {}
+    }
+}
+
+fn strip(e: &Expr) -> &Expr {
+    match &e.kind {
+        ExprKind::Paren(x) => strip(x),
+        _ => e,
     }
 }

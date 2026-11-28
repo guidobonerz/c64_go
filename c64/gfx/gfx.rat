@@ -1,0 +1,650 @@
+; c64/gfx: what the routines of both modes use (gfx_hires.rat, gfx_mc.rat):
+; the tables, the modes, colours, double buffering and the character sets.
+; Ported from c64_rust (lib/c64/src/rat/gfxtab.rat, gfx_chars.rat).
+;
+; What a program contains is decided here. The functions of gfx.go that
+; switch to a mode call a function of a package of their own (c64/gfx/
+; internal/...), whose assembly defines a name and comes before this file:
+;
+;   GFX_USE_HB  Hires             GFX_USE_HC  HiresChars
+;   GFX_USE_MB  Multicolor, Koala GFX_USE_MC  MulticolorChars
+;   GFX_FLINE   FLine             GFX_DOUBLE  DoubleBuffer
+;   GFX_CIRCLE  Circle
+;   GFX_UNCLIPPED  the package c64/gfx/unclipped
+;
+; From those: GFX_HIRES and GFX_MC (the routines of gfx_hires.rat and
+; gfx_mc.rat), GFX_BITMAP and GFX_CHARS (what is drawn into).
+.ifdef GFX_USE_HB {
+GFX_HIRES = 1
+GFX_BITMAP = 1
+} .else {
+.ifdef GFX_USE_HC {
+GFX_HIRES = 1
+}
+.ifdef GFX_USE_MB {
+GFX_BITMAP = 1
+}
+}
+.ifdef GFX_USE_MC {
+GFX_MC = 1
+GFX_CHARS = 1
+} .else {
+.ifdef GFX_USE_MB {
+GFX_MC = 1
+}
+.ifdef GFX_USE_HC {
+GFX_CHARS = 1
+}
+}
+
+;;;
+; The address of each cell row of what is drawn into: the bitmap at $6000
+; (with double buffering the one at $A000 too), or the character set at
+; $4800 ($5000), a bitmap of 16 cell rows 128 bytes apart: character
+; 16 * row + column is in row `row` and column `column` of the square.
+gft_rowlo:
+        .fill 25, <($6000 + i * 320)
+gft_rowhi:
+        .fill 25, >($6000 + i * 320)
+
+;;;
+; The bits from x & 7 to the right end of a byte, and up to x & 7.
+gft_left:
+        .byte $ff, $7f, $3f, $1f, $0f, $07, $03, $01
+gft_right:
+        .byte $80, $c0, $e0, $f0, $f8, $fc, $fe, $ff
+
+;;;
+; What is drawn into: 0 = the first bitmap, $40 = the second (what is
+; added to the high bytes of $6000 and $4000); for a character set 0 = the
+; first, 8 = the second (added to the high byte of $4800).
+gft_back:
+        .byte 0
+
+;;;
+.ifdef GFX_CHARS {
+; The size of the screen that is drawn into, in programs that draw into a
+; character set (only they have it: the routines take these numbers in
+; place of those of the bitmap).
+;   +0: the height, +1: the height less one, +2/+3: the width of hires
+;   (bits), +4/+5: that less one, +6: the width of multicolour (pixels),
+;   +7: that less one, +8/+9: the distance of two cell rows
+gft_geom:
+        .byte 128, 127, 128, 0, 127, 0, 64, 63, 128, 0
+; gft_geom for the character set and for the bitmap
+gft_sizes:
+        .byte 128, 127, 128, 0, 127, 0, 64, 63, 128, 0
+.ifdef GFX_BITMAP {
+        .byte 200, 199, <320, >320, <319, >319, 160, 159, <320, >320
+}
+
+; The row tables for X cell rows from the page in A on, gft_geom+8/+9
+; apart.
+gft_rows:
+        sta rt_n+1
+        lda #0
+        tay
+@row:   sta gft_rowlo,y
+        clc
+        adc gft_geom+8
+        pha
+        lda rt_n+1
+        sta gft_rowhi,y
+        adc gft_geom+9
+        sta rt_n+1
+        pla
+        iny
+        dex
+        bne @row
+        rts
+}
+
+;;;
+; The mode in A is the one that is drawn in from now on (bit 7:
+; multicolour, bit 6: a character set), into the first bitmap or character
+; set: setMode(m byte).
+gfx__setMode:
+        sta gfx__mode
+.ifdef GFX_DOUBLE {
+        jsr gft_port            ; the BASIC ROM is back
+}
+.ifdef GFX_CHARS {
+        ldy #9
+        lda #>gfx__charset
+        ldx #16
+.ifdef GFX_BITMAP {
+        bit gfx__mode
+        bvs @chars
+        ldy #19
+        lda #>gfx__bitmap
+        ldx #25
+@chars:
+}
+        pha
+        stx rt_n
+        ldx #9
+@geom:  lda gft_sizes,y
+        sta gft_geom,x
+        dey
+        dex
+        bpl @geom
+        ldx rt_n
+        pla
+        jsr gft_rows
+        lda #0
+        sta gft_back
+} .else {
+.ifdef GFX_DOUBLE {
+        lda gft_back
+        beq @first
+        jsr gft_swap
+@first:
+}
+}
+.ifdef GFX_HIRES {
+.ifdef GFX_MC {
+        ldy #15                 ; the routines of the mode
+        bit gfx__mode
+        bpl @vec
+        ldy #31
+@vec:   ldx #15
+@copy:  lda gft_vecs,y
+        sta gft_vec,x
+        dey
+        dex
+        bpl @copy
+}
+}
+        rts
+
+;;;
+; A program that draws in hires and in multicolour: the Go functions go
+; through vectors to the routines of the mode. (A program with one of the
+; two has the names of the Go functions at the routines.)
+;
+; The table names every routine of both modes, so with this section a
+; program has them all. That is why only gft_dual starts in the first
+; column here, and the other labels are indented: the compiler takes a
+; section for the names in the first column. gft_dual is referred to by the
+; sections of c64/gfx/internal/gfxhb and gfxhc, and those by gfxmb and
+; gfxmc: only a program with both modes has this text.
+.ifdef GFX_HIRES {
+.ifdef GFX_MC {
+gft_dual:
+        gft_vecs:
+        .word gfh_plot, gfh_point, gfh_line, gfh_hline, gfh_vline, gfh_area, gfh_rect
+.ifdef GFX_CIRCLE {
+        .word gfh_circle
+} .else {
+        .word 0
+}
+        .word gfm_plot, gfm_point, gfm_line, gfm_hline, gfm_vline, gfm_area, gfm_rect
+.ifdef GFX_CIRCLE {
+        .word gfm_circle
+} .else {
+        .word 0
+}
+        .align 2
+        gft_vec:
+        .fill 16, 0
+        gfx__Plot:
+        jmp (gft_vec)
+        gfx__Point:
+        jmp (gft_vec+2)
+        gfx__Line:
+        jmp (gft_vec+4)
+        gfx__HLine:
+        jmp (gft_vec+6)
+        gfx__VLine:
+        jmp (gft_vec+8)
+        gfx__FillRect:
+        jmp (gft_vec+10)
+        gfx__Rect:
+        jmp (gft_vec+12)
+.ifdef GFX_CIRCLE {
+        gfx__circle:
+        jmp (gft_vec+14)
+}
+}
+}
+
+;;;
+; The arguments of FillRect (x, y, w, h) as two corners: w and h are
+; replaced by x + w - 1 and y + h - 1.
+gft_wha:
+        ldx #2
+@axis:  sec
+        lda gfx__FillRect__args,x
+        sbc #1
+        tay
+        lda gfx__FillRect__args+1,x
+        sbc #0
+        pha
+        clc
+        tya
+        adc gfx__FillRect__args+4,x
+        sta gfx__FillRect__args+4,x
+        pla
+        adc gfx__FillRect__args+5,x
+        sta gfx__FillRect__args+5,x
+        dex
+        dex
+        bpl @axis
+        rts
+
+;;;
+; The same for the arguments of Rect.
+gft_whr:
+        ldx #2
+@axis:  sec
+        lda gfx__Rect__args,x
+        sbc #1
+        tay
+        lda gfx__Rect__args+1,x
+        sbc #0
+        pha
+        clc
+        tya
+        adc gfx__Rect__args+4,x
+        sta gfx__Rect__args+4,x
+        pla
+        adc gfx__Rect__args+5,x
+        sta gfx__Rect__args+5,x
+        dex
+        dex
+        bpl @axis
+        rts
+
+;;;
+; Clear(): clears the bitmap (or the character set) that is drawn into.
+gfx__Clear:
+        lda #0
+        sta rt_n
+        lda gft_rowhi           ; where it starts
+.ifdef GFX_CHARS {
+.ifdef GFX_BITMAP {
+        bit gfx__mode
+        bvc @bitmap
+}
+        ldx #>2048
+        ldy #<2048
+        beq gft_fill
+@bitmap:
+}
+.ifdef GFX_BITMAP {
+        ldx #>8000
+        ldy #<8000
+}
+; Fills X pages and Y bytes from the page A on with the value in rt_n.
+gft_fill:
+        sta zp_ptr1+1
+        sty rt_n+1
+        lda #0
+        sta zp_ptr1
+        tay
+        lda rt_n
+        cpx #0
+        beq @rest
+@page:  sta (zp_ptr1),y
+        iny
+        bne @page
+        inc zp_ptr1+1
+        dex
+        bne @page
+@rest:  cpy rt_n+1
+        beq @done
+        sta (zp_ptr1),y
+        iny
+        bne @rest
+@done:  rts
+
+; colors(v byte): fills the colour matrix of the bitmap that is drawn
+; into.
+gfx__colors:
+        sta rt_n
+        lda #>gfx__matrix
+        clc
+        adc gft_back
+; 1000 bytes from the page A on with the value in rt_n.
+gft_fill1000:
+        ldx #>1000
+        ldy #<1000
+        bne gft_fill
+
+;;;
+; fill1000(page, v byte): 1000 bytes from a page on.
+gfx__fill1000:
+        stx rt_n
+        jmp gft_fill1000
+
+;;;
+; cell(col, row, v byte): one byte of the colour matrix of the bitmap that
+; is drawn into.
+gfx__cell:
+        sta rt_a
+        sty rt_a+1
+        txa
+        asl
+        asl
+        asl                     ; row * 8 (up to 192)
+        sta zp_ptr0
+        ldx #0
+        stx zp_ptr0+1
+        asl
+        rol zp_ptr0+1
+        asl
+        rol zp_ptr0+1           ; row * 32 (the carry is clear)
+        adc zp_ptr0             ; row * 40
+        bcc @col
+        inc zp_ptr0+1
+        clc
+@col:   adc rt_a
+        sta zp_ptr0
+        lda zp_ptr0+1
+        adc #>gfx__matrix
+        adc gft_back
+        sta zp_ptr0+1
+        lda rt_a+1
+        ldy #0
+        sta (zp_ptr0),y
+        rts
+
+;;;
+; show(): the VIC shows the mode that is drawn in: bank 1 with the colour
+; matrix (the screen) at $4000 and the bitmap at $6000 or the character
+; set at $4800.
+gfx__show:
+        lda $dd02
+        ora #$03
+        sta $dd02
+        ldy #2
+        jsr gft_bank
+        lda $d011
+        and #$9f                ; no extended colours
+        ldx #$02                ; the characters at +$0800
+        bit gfx__mode
+        bvs @chars
+        ora #$20                ; the bitmap, at +$2000
+        ldx #$08
+@chars: sta $d011
+        stx $d018
+        lda $d016
+        and #$ef
+        bit gfx__mode
+        bpl @hires
+        ora #$10
+@hires: sta $d016
+        rts
+
+;;;
+; Shows the VIC bank with the bits Y of $DD00.
+gft_bank:
+        tya
+        eor $dd00
+        and #$03
+        eor $dd00
+        sta $dd00
+        rts
+
+;;;
+; Text(): the text screen at $0400 again.
+gfx__Text:
+.ifdef GFX_DOUBLE {
+        jsr gft_port            ; the BASIC ROM is back
+}
+        lda $d011
+        and #$df
+        sta $d011
+        lda $d016
+        and #$ef
+        sta $d016
+        ldy #3
+        jsr gft_bank
+        lda #$15
+        sta $d018
+        rts
+
+;;;
+.ifdef GFX_BITMAP {
+.ifdef GFX_MC {
+; koala(p *byte): the parts of a Koala picture (with its load address) to
+; where they are shown: the bitmap, the colour matrix, the colour RAM and
+; the background.
+gfx__koala:
+        clc
+        adc #2
+        sta zp_ptr0
+        txa
+        adc #0
+        sta zp_ptr0+1
+        lda #>gfx__bitmap
+        ldx #<8000
+        ldy #>8000
+        jsr @copy
+        lda #>gfx__matrix
+        jsr @k
+        lda #$d8
+        jsr @k
+        ldy #0
+        lda (zp_ptr0),y
+        sta $d021
+        rts
+@k:     ldx #<1000
+        ldy #>1000
+@copy:  sta zp_ptr1+1
+        stx rt_n
+        sty rt_n+1
+        lda #0
+        sta zp_ptr1
+        jsr rt_memcpy
+        clc                     ; (the pages are added already)
+        lda zp_ptr0
+        adc rt_n
+        sta zp_ptr0
+        bcc @same
+        inc zp_ptr0+1
+@same:  rts
+}
+}
+
+;;;
+.ifdef GFX_CHARS {
+; chars(color, rest byte): the screen of the modes with characters: the
+; square of the characters 0-255 (16 x 16, from column 12 and row 4 on) in
+; the colour `color` (colour RAM), the rest of the screen character 0 in
+; the colour `rest`.
+gfx__chars:
+        pha
+        stx rt_n
+        lda #$d8
+        jsr gft_fill1000
+        lda #0
+        sta rt_n
+        lda #>gfx__matrix
+        jsr gft_fill1000
+        lda #<(4 * 40 + 12)
+        sta zp_ptr0
+        sta zp_ptr1
+        lda #>gfx__matrix
+        sta zp_ptr0+1
+        lda #$d8
+        sta zp_ptr1+1
+        pla
+        sta rt_n
+        ldx #0
+@row:   ldy #0
+@col:   txa
+        sta (zp_ptr0),y
+        lda rt_n
+        sta (zp_ptr1),y
+        inx
+        beq @done
+        iny
+        cpy #16
+        bne @col
+        clc
+        lda zp_ptr0
+        adc #40
+        sta zp_ptr0
+        sta zp_ptr1
+        bcc @row
+        inc zp_ptr0+1
+        inc zp_ptr1+1
+        bne @row
+@done:  rts
+}
+
+;;;
+.ifdef GFX_DOUBLE {
+; Double buffering: two bitmaps, one on the screen and one that is drawn
+; into.
+;
+;   first:  bitmap $6000, colour matrix $4000 (VIC bank 1)
+;   second: bitmap $A000, colour matrix $8000 (VIC bank 2)
+;
+; Both have the bitmap in the upper half of their bank, so $D018 stays and
+; one store to $DD00 changes the picture. (In bank 2 the VIC sees the
+; character ROM at $9000, so the bitmap cannot be at $8000.) $A000 is
+; under the BASIC ROM, which is switched off while there are two bitmaps:
+; the drawing routines read what they change. The drawing routines take
+; every address from gft_rowhi, so changing that table changes where they
+; draw.
+;
+; For a character set: the first at $4800 ($D018 = $02), the second at
+; $5000 ($D018 = $04), the screen at $4000 for both.
+
+; double(): starts double buffering: the second bitmap gets the colours of
+; the first one, is cleared and is the one that is drawn into.
+gfx__double:
+.ifdef GFX_CHARS {
+.ifdef GFX_BITMAP {
+        bit gfx__mode
+        bvc @bitmap
+}
+        jsr gft_swap
+        jmp gfx__Clear
+@bitmap:
+}
+.ifdef GFX_BITMAP {
+        lda gft_basic
+        bne @ram
+        lda $01                 ; RAM at $A000
+        sta gft_basic
+        and #$fe
+        sta $01
+@ram:
+        lda #0
+        sta zp_ptr0
+        sta zp_ptr1
+        lda #>gfx__matrix
+        sta zp_ptr0+1
+        asl
+        sta zp_ptr1+1
+        lda #<1000
+        sta rt_n
+        lda #>1000
+        sta rt_n+1
+        jsr rt_memcpy
+        jsr gft_swap
+        jmp gfx__Clear
+}
+
+}
+;;;
+.ifdef GFX_DOUBLE {
+; The memory configuration ($01) from before the double buffering, if
+; there are two bitmaps: the BASIC ROM is back.
+gft_port:
+        lda gft_basic
+        beq @none
+        sta $01
+        lda #0
+        sta gft_basic
+@none:  rts
+; $01 as it was when DoubleBuffer made RAM of the BASIC ROM, else 0.
+gft_basic:
+        .byte 0
+
+}
+;;;
+.ifdef GFX_DOUBLE {
+; SingleBuffer(): ends double buffering: the first bitmap is shown and
+; drawn into, and the BASIC ROM is back.
+gfx__SingleBuffer:
+        lda gft_back
+        beq @first
+        jsr gft_swap
+@first: jsr gft_port
+.ifdef GFX_CHARS {
+.ifdef GFX_BITMAP {
+        bit gfx__mode
+        bvc @bitmap
+}
+        lda #$02
+        sta $d018
+        rts
+@bitmap:
+}
+.ifdef GFX_BITMAP {
+        ldy #2
+        jmp gft_bank
+}
+
+}
+;;;
+.ifdef GFX_DOUBLE {
+; Flip(): shows the bitmap that was drawn into; the other one is drawn
+; into from now on.
+gfx__Flip:
+.ifdef GFX_CHARS {
+.ifdef GFX_BITMAP {
+        bit gfx__mode
+        bvc @bitmap
+}
+        lda gft_back            ; 0 or 8: $D018 = $02 or $04
+        lsr
+        lsr
+        adc #2
+        sta $d018
+        bne gft_swap
+@bitmap:
+}
+.ifdef GFX_BITMAP {
+        ldy #2
+        lda gft_back
+        beq @show
+        dey
+@show:  jsr gft_bank
+}
+; The other bitmap is the one that is drawn into.
+gft_swap:
+.ifdef GFX_CHARS {
+.ifdef GFX_BITMAP {
+        bit gfx__mode
+        bvc @bitmap
+}
+        lda gft_back
+        eor #$08
+        sta gft_back
+        ldx #15
+@crow:  lda gft_rowhi,x
+        eor #$18                ; $48-$4f and $50-$57
+        sta gft_rowhi,x
+        dex
+        bpl @crow
+        rts
+@bitmap:
+}
+.ifdef GFX_BITMAP {
+        lda gft_back
+        eor #$40
+        sta gft_back
+        ldx #24
+@row:   lda gft_rowhi,x
+        eor #$c0                ; $60-$7f and $a0-$bf
+        sta gft_rowhi,x
+        dex
+        bpl @row
+        rts
+}
+}

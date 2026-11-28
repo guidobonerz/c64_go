@@ -14,8 +14,6 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-/// Runtime BSS at the start of __bss (see runtime.rat).
-const RT_BSS: u32 = 160;
 const ZP_FIRST: u32 = 0x16;
 const ZP_LAST: u32 = 0x8f;
 
@@ -41,6 +39,30 @@ struct FrameInfo {
     ret_size: u32,
     size: u32,
     tmp: u32,
+    /// (temporary, offset, size) of what was allocated in the frame
+    objects: Vec<(bool, u32, u32)>,
+}
+
+impl FrameInfo {
+    /// Up to three bytes of arguments are passed in A, X, Y.
+    fn arg_regs(&self) -> u32 {
+        if self.arg_bytes <= 3 {
+            self.arg_bytes
+        } else {
+            0
+        }
+    }
+    /// Up to three bytes of results are returned in A, X, Y.
+    fn ret_regs(&self) -> u32 {
+        if self.ret_size <= 3 {
+            self.ret_size
+        } else {
+            0
+        }
+    }
+    fn abi(&self) -> crate::opt::Abi {
+        crate::opt::Abi { arg_regs: self.arg_regs(), ret_regs: self.ret_regs(), go: !self.asm }
+    }
 }
 
 struct FixedBlock {
@@ -73,6 +95,16 @@ pub struct Gen<'a> {
     zp_next: u32,
     active: HashSet<PkgId>,
     arg_blocks: HashSet<String>,
+    /// compiled functions that assembly refers to or that run as goroutines
+    threads: HashSet<InstId>,
+    go_targets: HashSet<InstId>,
+    /// symbols in the zero page, and symbols of hardware (//c64:at)
+    zp_syms: HashSet<String>,
+    at_syms: HashMap<String, (u32, u32)>,
+    /// generated code per function: (label, code, instance)
+    funcs_out: Vec<(String, String, Option<InstId>)>,
+    uses_go: bool,
+    pub optimize: bool,
     pub warnings: Vec<String>,
 }
 
@@ -109,6 +141,13 @@ impl<'a> Gen<'a> {
             zp_next: ZP_FIRST,
             active: HashSet::new(),
             arg_blocks: HashSet::new(),
+            threads: HashSet::new(),
+            go_targets: HashSet::new(),
+            zp_syms: HashSet::new(),
+            at_syms: HashMap::new(),
+            funcs_out: vec![],
+            uses_go: false,
+            optimize: true,
             warnings: vec![],
         }
     }
@@ -175,7 +214,7 @@ impl<'a> Gen<'a> {
             off += self.p.size(*t);
         }
         let ret_size: u32 = inst.sig.results.iter().map(|t| self.p.size(*t)).sum();
-        let f = FrameInfo { label, asm, param_offs: offs, arg_bytes: off, ret_off: off, ret_size, size: 0, tmp: 0 };
+        let f = FrameInfo { label, asm, param_offs: offs, arg_bytes: off, ret_off: off, ret_size, size: 0, tmp: 0, objects: vec![] };
         self.frames.insert(i, f.clone());
         if !self.queued.contains(&i) {
             self.queued.insert(i);
@@ -212,7 +251,7 @@ impl<'a> Gen<'a> {
         let pre = self.pkg_prefix(pid);
         for &v in &self.p.pkgs[pid].globals.clone() {
             let l = format!("{}__{}", pre, sanitize(&self.p.vars[v].name));
-            if text.contains(&l) {
+            if has_word(&text, &l) {
                 self.global(v);
             }
         }
@@ -222,9 +261,12 @@ impl<'a> Gen<'a> {
                 continue;
             }
             let l = self.func_base_label(f, &[]);
-            if text.contains(&l) || !fi.has_body {
+            if has_word(&text, &l) || !fi.has_body {
                 if let Some(i) = self.p.insts.iter().position(|x| x.func == f && x.targs.is_empty()) {
                     self.frame(i);
+                    if fi.has_body {
+                        self.threads.insert(i);
+                    }
                 }
             }
         }
@@ -285,6 +327,10 @@ impl<'a> Gen<'a> {
             }
         } else if let Some(at) = d.at {
             let _ = writeln!(self.equ, "{} = ${:04x}", label, at);
+            self.at_syms.insert(label.clone(), (at, size));
+            if at < 0x100 {
+                self.zp_syms.insert(label.clone());
+            }
             if (0x0801..0xa000).contains(&at) && size > 0 {
                 self.fixed_vars.push((at, vi.name.clone()));
             }
@@ -293,6 +339,7 @@ impl<'a> Gen<'a> {
                 self.warnings.push(format!("ERROR {}: zero page is full: {} does not fit", self.p.files.pos(vi.pos), vi.name));
             }
             let _ = writeln!(self.equ, "{} = ${:02x}", label, self.zp_next);
+            self.zp_syms.insert(label.clone());
             self.zp_next += size;
         } else {
             let di = self.new_data(&label, size, d.align);
@@ -408,13 +455,11 @@ impl<'a> Gen<'a> {
         }
 
         // package initializers
-        let mut code = String::new();
         let mut init_labels = vec![];
         for &pid in order {
             let label = format!("{}__init", self.pkg_prefix(pid));
             self.labels.insert(label.clone());
-            let s = self.gen_package_init(pid, &label)?;
-            code.push_str(&s);
+            self.gen_package_init(pid, &label)?;
             init_labels.push(label);
         }
         let mf = self.frame(main_inst);
@@ -423,8 +468,7 @@ impl<'a> Gen<'a> {
                 continue;
             }
             self.order.push(i);
-            let s = self.gen_func(i)?;
-            code.push_str(&s);
+            self.gen_func(i)?;
         }
         for w in &self.warnings {
             if let Some(m) = w.strip_prefix("ERROR ") {
@@ -434,26 +478,243 @@ impl<'a> Gen<'a> {
         self.check_recursion()?;
         self.check_shared(main_inst, &init_labels);
 
-        let mut out = String::new();
-        out.push_str(".syntax rat\n; generated by c64_go\n.platform c64\n.basicupstart rt_start\n\n");
-        out.push_str(&self.equ);
-        out.push_str(RUNTIME);
-        out.push_str("\nrt_main:\n");
-        for l in &init_labels {
-            let _ = writeln!(out, "        jsr {}", l);
+        // where the frames are: overlaid along the call graph, in the zero
+        // page as far as it has room
+        let offs = self.layout(&mf.label, &init_labels);
+        let zp_lo = self.zp_next;
+        let cap = ZP_LAST + 1 - zp_lo.min(ZP_LAST + 1);
+        let mut frames: Vec<FrameInfo> = self.frames.values().filter(|f| !f.asm && f.size > 0).cloned().collect();
+        frames.sort_by(|a, b| a.label.cmp(&b.label));
+        let mut zp_frames = String::new();
+        let mut bss_frames = String::new();
+        let mut zp_top = if zp_lo > ZP_FIRST { zp_lo - 1 } else { 0 };
+        let mut frame_bss = 0;
+        for f in &frames {
+            let off = offs.get(&f.label).copied().unwrap_or(0);
+            let w = if off + f.size <= cap && self.optimize {
+                let _ = writeln!(zp_frames, "{}__f = ${:02x}", f.label, zp_lo + off);
+                self.zp_syms.insert(format!("{}__f", f.label));
+                self.zp_syms.insert(format!("{}__t", f.label));
+                zp_top = zp_top.max(zp_lo + off + f.size - 1);
+                &mut zp_frames
+            } else {
+                let _ = writeln!(bss_frames, "{}__f = __frames + {}", f.label, off);
+                frame_bss = frame_bss.max(off + f.size);
+                &mut bss_frames
+            };
+            let _ = writeln!(w, "{}__t = {}__f + {}", f.label, f.label, f.size - f.tmp);
         }
-        let _ = writeln!(out, "        jmp {}", mf.label);
-        out.push_str(&code);
+
+        // What is left of the zero page goes to the argument blocks of
+        // assembly functions and to small variables that start as zero,
+        // the most used first.
+        let zp_extent = frames.iter().filter(|f| self.zp_syms.contains(&format!("{}__f", f.label))).map(|f| offs.get(&f.label).copied().unwrap_or(0) + f.size).max().unwrap_or(0);
+        let mut zp_free = zp_lo + zp_extent;
+        let mut zp_placed: HashSet<String> = HashSet::new();
+        let mut zp_zero = zp_lo > ZP_FIRST;
+        if self.optimize {
+            let mut scan = String::new();
+            for (_, text, _) in &self.funcs_out {
+                scan.push_str(text);
+            }
+            for &pid in order {
+                if self.active.contains(&pid) {
+                    for (_, text) in &self.p.pkgs[pid].asm {
+                        scan.push_str(text);
+                    }
+                }
+            }
+            // (label, size, zero-initialized variable)
+            let mut cands: Vec<(String, u32, bool)> = self.bss.iter().filter(|(l, _)| self.arg_blocks.contains(l)).map(|(l, n)| (l.clone(), *n, false)).collect();
+            for d in &self.data {
+                let zero = d.align <= 1 && !d.bytes.is_empty() && d.bytes.len() <= 4 && d.bytes.iter().all(|b| b.is_empty() || b == "0" || b == "$00");
+                if zero && !d.label.starts_with("str_") && !d.label.starts_with("lit") {
+                    cands.push((d.label.clone(), d.bytes.len() as u32, true));
+                }
+            }
+            let mut ranked: Vec<(usize, String, u32, bool)> = cands.into_iter().map(|(l, n, z)| (count_word(&scan, &l), l, n, z)).filter(|c| c.0 > 1).collect();
+            // most references per byte first
+            ranked.sort_by(|a, b| (b.0 as u64 * a.2 as u64).cmp(&(a.0 as u64 * b.2 as u64)).then(a.1.cmp(&b.1)));
+            for (_, l, n, z) in ranked {
+                if zp_free + n > ZP_LAST + 1 {
+                    continue;
+                }
+                let _ = writeln!(zp_frames, "{} = ${:02x}", l, zp_free);
+                self.zp_syms.insert(l.clone());
+                zp_placed.insert(l);
+                zp_free += n;
+                zp_top = zp_top.max(zp_free - 1);
+                zp_zero |= z;
+            }
+        }
+
+        // the code of the functions, optimized
+        let mut calls: HashMap<String, crate::opt::Abi> = self.frames.values().map(|f| (f.label.clone(), f.abi())).collect();
+        for (name, arg_regs, ret) in [
+            ("$ffd2", 1, false),
+            ("rt_print_inline", 0, false),
+            ("rt_print_str", 0, false),
+            ("rt_print_bool", 1, false),
+            ("rt_print_u16", 2, false),
+            ("rt_print_i16", 2, false),
+            ("rt_print_u32", 0, false),
+            ("rt_print_i32", 0, false),
+            ("rt_mul16", 0, false),
+            ("rt_mul8", 0, false),
+            ("rt_divu8", 0, false),
+            ("rt_mul16u", 0, false),
+            ("rt_mul16s", 0, false),
+            ("rt_mul32", 0, false),
+            ("rt_divu16", 0, false),
+            ("rt_divs16", 0, false),
+            ("rt_divu32", 0, false),
+            ("rt_divs32", 0, false),
+            ("rt_memcpy", 0, false),
+            ("rt_memzero", 0, false),
+            ("rt_streq", 0, true),
+            ("rt_jsrind", 0, false),
+            ("rt_go", 3, false),
+            ("rt_panic", 0, false),
+            ("rt_panic_msg", 0, false),
+        ] {
+            calls.insert(name.to_string(), crate::opt::Abi { arg_regs, ret_regs: ret as u32, go: ret });
+        }
+        let mut code = String::new();
+        let mut live_inits = vec![];
+        let funcs = std::mem::take(&mut self.funcs_out);
+        for (label, text, inst) in &funcs {
+            let fr = match inst {
+                Some(i) => self.frames[i].clone(),
+                None => self.frames.values().find(|f| f.label == *label).unwrap().clone(),
+            };
+            let text = if self.optimize {
+                let zp = |s: &str| self.zp_syms.contains(s);
+                let volatile = |s: &str| self.at_syms.contains_key(s);
+                let ctx = crate::opt::Ctx {
+                    label,
+                    f_size: fr.size - fr.tmp,
+                    t_size: fr.tmp,
+                    objects: &fr.objects,
+                    ret_off: fr.ret_off,
+                    ret_size: fr.ret_size,
+                    abi: fr.abi(),
+                    calls: &calls,
+                    zp: &zp,
+                    volatile: &volatile,
+                };
+                crate::opt::optimize(text, &ctx)
+            } else {
+                text.clone()
+            };
+            if inst.is_none() {
+                // a package initializer that does nothing is left out
+                let empty = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with(';') && !l.ends_with(':')).all(|l| l == "rts");
+                if empty {
+                    continue;
+                }
+                live_inits.push(label.clone());
+            }
+            code.push_str(&text);
+        }
+        // Assembly of the packages and of the runtime: a file is a list of
+        // sections separated by lines starting with ;;; — the first one is
+        // always part of the program, the others only if the program
+        // refers to a name they define.
+        let mut always = String::new();
+        let mut sections: Vec<(String, Vec<String>, bool)> = vec![];
+        let mut files: Vec<(String, &str)> = vec![];
         for &pid in order {
             if !self.active.contains(&pid) {
                 continue;
             }
             for (name, text) in &self.p.pkgs[pid].asm {
-                let _ = write!(out, "\n; ---- {} ----\n{}\n", name, text);
+                files.push((name.clone(), text.as_str()));
             }
         }
+        for (name, text) in &files {
+            for (k, sec) in text.split("
+;;;").enumerate() {
+                if k == 0 {
+                    let _ = write!(always, "
+; ---- {} ----
+{}
+", name, sec);
+                } else {
+                    sections.push((format!("
+; ---- {} ----
+;{}
+", name, sec), section_names(sec), false));
+                }
+            }
+        }
+        code.push_str(&always);
+        let mut rt_sections: Vec<(String, Vec<String>, bool)> = vec![];
+        for sec in RUNTIME.split("
+;;;") {
+            // the registers of the runtime are always there
+            let header = !sec.lines().any(|l| !l.starts_with(char::is_whitespace) && l.split(';').next().unwrap_or("").contains(':'));
+            rt_sections.push((format!("{}
+", sec), section_names(sec), header));
+        }
+        let mut runtime = String::new();
+        loop {
+            // (comments do not count as references)
+            let scan: String = format!("{}{}", code, runtime).lines().map(|l| l.split(';').next().unwrap_or("")).collect::<Vec<_>>().join("
+");
+            let mut added = false;
+            for (list, out) in [(&mut sections, &mut code), (&mut rt_sections, &mut runtime)] {
+                let mut k = 0;
+                while k < list.len() {
+                    let (text, names, header) = &list[k];
+                    if *header || names.iter().any(|l| has_word(&scan, l)) {
+                        out.push_str(text);
+                        list.remove(k);
+                        added = true;
+                    } else {
+                        k += 1;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        // what the program refers to: without the comments, and without the
+        // definitions of the runtime's registers
+        let strip = |t: &str| -> String {
+            t.lines().map(|l| l.split(';').next().unwrap_or("")).filter(|l| !(l.starts_with("rt_") && l.contains(" = $")) && !l.starts_with("zp_ptr")).collect::<Vec<_>>().join("
+")
+        };
+        let all = format!("{}
+{}", strip(&code), strip(&runtime));
+        let uses_rt = ["rt_a", "rt_b", "rt_r", "rt_n", "rt_t", "rt_jvec"].iter().any(|r| has_word(&all, r));
+        if uses_rt || self.uses_go {
+            zp_top = zp_top.max(0x15);
+        }
+        let mut rt_bss: Vec<(String, u32)> = vec![];
+        // variables that start as zero are not part of the file: they are
+        // cleared when the program starts
+        self.data.retain(|d| !zp_placed.contains(&d.label));
+        self.bss.retain(|(l, _)| !zp_placed.contains(l));
+        let is_zero = |d: &DataObj| d.align <= 1 && !d.bytes.is_empty() && d.bytes.iter().all(|b| b.is_empty() || b == "0" || b == "$00");
+        let mut zero_size: u32 = self.data.iter().filter(|d| is_zero(d)).map(|d| d.bytes.len() as u32).sum();
+        if zero_size < 16 {
+            zero_size = 0;
+        }
+        let start = self.start_exit(&all, &live_inits, &mf.label, zp_top, zp_zero, &mut rt_bss, zero_size);
+
+        let mut out = String::new();
+        out.push_str(".syntax rat\n; generated by c64_go\n.platform c64\n.basicupstart rt_start\n\n");
+        out.push_str(&self.equ);
+        out.push_str(&zp_frames);
+        out.push_str(&start);
+        out.push_str(&runtime);
+        out.push_str(&code);
         out.push_str("\n; ---- data ----\n");
         for d in &self.data {
+            if zero_size > 0 && is_zero(d) {
+                continue;
+            }
             if d.align > 1 {
                 let _ = writeln!(out, "        .align {}", d.align);
             }
@@ -461,14 +722,20 @@ impl<'a> Gen<'a> {
             write_bytes(&mut out, &d.bytes);
         }
         out.push_str("\n; ---- bss (not part of the file) ----\n__bss = *\n");
-        let mut off = RT_BSS;
-        let mut frames: Vec<&FrameInfo> = self.frames.values().filter(|f| !f.asm).collect();
-        frames.sort_by(|a, b| a.label.cmp(&b.label));
-        for f in frames {
-            let _ = writeln!(out, "{}__f = __bss + {}", f.label, off);
-            let _ = writeln!(out, "{}__t = {}__f + {}", f.label, f.label, f.size - f.tmp);
-            off += f.size;
+        let mut off = 0;
+        if zero_size > 0 {
+            for d in self.data.iter().filter(|d| is_zero(d)) {
+                let _ = writeln!(out, "{} = __bss + {}", d.label, off);
+                off += d.bytes.len() as u32;
+            }
         }
+        for (l, n) in &rt_bss {
+            let _ = writeln!(out, "{} = __bss + {}", l, off);
+            off += n;
+        }
+        let _ = writeln!(out, "__frames = __bss + {}", off);
+        off += frame_bss;
+        out.push_str(&bss_frames);
         for (l, n) in &self.bss {
             let _ = writeln!(out, "{} = __bss + {}", l, off);
             off += n;
@@ -493,6 +760,193 @@ impl<'a> Gen<'a> {
             write_bytes(&mut out, &bs);
         }
         Ok(out)
+    }
+
+    /// Offsets of the frames. A function's frame starts where the frames of
+    /// all its callers end, so functions that are never active together
+    /// share memory. Functions that run in interrupts, from assembly or as
+    /// goroutines can interrupt anything: each of them and what it calls
+    /// gets memory after everything before.
+    fn layout(&self, main: &str, inits: &[String]) -> HashMap<String, u32> {
+        let sizes: HashMap<String, u32> = self.frames.values().filter(|f| !f.asm).map(|f| (f.label.clone(), f.size)).collect();
+        let mut offs: HashMap<String, u32> = HashMap::new();
+        let mut extent = 0u32;
+        let place = |root: &str, base: u32, offs: &mut HashMap<String, u32>, extent: &mut u32| {
+            let mut work = vec![(root.to_string(), base)];
+            while let Some((l, at)) = work.pop() {
+                let cur = offs.get(&l).copied();
+                if cur.is_some_and(|c| c >= at) {
+                    continue;
+                }
+                offs.insert(l.clone(), at);
+                let end = at + sizes.get(&l).copied().unwrap_or(0);
+                *extent = (*extent).max(end);
+                if let Some(cs) = self.callees.get(&l) {
+                    let mut cs: Vec<&FrameInfo> = cs.iter().filter_map(|i| self.frames.get(i)).filter(|f| !f.asm).collect();
+                    cs.sort_by(|a, b| a.label.cmp(&b.label));
+                    for c in cs {
+                        work.push((c.label.clone(), end));
+                    }
+                }
+            }
+        };
+        for l in inits {
+            place(l, 0, &mut offs, &mut extent);
+        }
+        place(main, 0, &mut offs, &mut extent);
+        let mut roots: Vec<String> = self.addr_taken.iter().chain(self.threads.iter()).filter_map(|i| self.frames.get(i)).filter(|f| !f.asm).map(|f| f.label.clone()).collect();
+        roots.sort();
+        roots.dedup();
+        for r in roots {
+            let base = extent;
+            place(&r, base, &mut offs, &mut extent);
+        }
+        offs
+    }
+
+    /// The addresses that the program text names: hardware registers.
+    fn touched(&self, text: &str) -> HashSet<u32> {
+        let mut t = HashSet::new();
+        let b = text.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'$' {
+                let mut j = i + 1;
+                while j < b.len() && b[j].is_ascii_hexdigit() {
+                    j += 1;
+                }
+                if j - i == 5 {
+                    if let Ok(v) = u32::from_str_radix(&text[i + 1..j], 16) {
+                        t.insert(v);
+                    }
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        for (sym, (base, size)) in &self.at_syms {
+            let mut from = 0;
+            while let Some(k) = text[from..].find(sym.as_str()) {
+                let at = from + k;
+                let end = at + sym.len();
+                from = end;
+                let before = at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_');
+                let after = end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_');
+                if before || after {
+                    continue;
+                }
+                let rest = &text[end..];
+                let line = rest.split('\n').next().unwrap_or("");
+                let mut off = 0u32;
+                if let Some(n) = line.strip_prefix('+') {
+                    let digits: String = n.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    off = digits.parse().unwrap_or(0);
+                }
+                if line.contains(",x") || line.contains(",y") || line.contains(')') {
+                    // indexed, or the address itself: any byte of the variable
+                    for a in *base..*base + (*size).max(1) {
+                        t.insert(a);
+                    }
+                } else {
+                    t.insert(base + off);
+                }
+            }
+        }
+        t
+    }
+
+    /// rt_start and rt_exit: what is saved at the start and restored when
+    /// the program returns to BASIC depends on what the program touches.
+    #[allow(clippy::too_many_arguments)]
+    fn start_exit(&self, text: &str, inits: &[String], main: &str, zp_top: u32, zp_zero: bool, bss: &mut Vec<(String, u32)>, zero: u32) -> String {
+        let t = self.touched(text);
+        let any = |a: &[u32]| a.iter().any(|x| t.contains(x));
+        let vic = any(&[0xd011, 0xd016, 0xd018, 0xdd00, 0xd015]) || has_word(text, "mem__Poke");
+        let sid = (0xd400..=0xd418).any(|a| t.contains(&a));
+        let irq = any(&[0x0314, 0x0315, 0xd01a]) || self.uses_go;
+        let port = text.lines().any(|l| matches!(l.trim(), "sta $01" | "stx $01" | "sty $01" | "inc $01" | "dec $01"));
+        let sp = has_word(text, "rt_exit") || self.uses_go;
+        let zpn = if zp_top >= 2 { zp_top - 1 } else { 0 };
+        let mut s = String::from("\nrt_start:\n");
+        if has_word(text, "rt_go") {
+            for (l, n) in [("rt_gsp", 4), ("rt_gcur", 1), ("rt_gold", 2)] {
+                bss.push((l.into(), n));
+            }
+            // no goroutines yet: rt_go installs the switch on its first call
+            s.push_str("        lda #0\n        sta rt_gold+1\n");
+        }
+        let mut e = String::new();
+        let mut saved: Vec<(&str, &str)> = vec![];
+        if zpn > 0 {
+            bss.push(("rt_zpsave".into(), zpn));
+            let _ = writeln!(s, "        ldx #{}", zpn);
+            s.push_str("@save:  lda $01,x\n        sta rt_zpsave-1,x\n");
+            if zp_zero {
+                // variables in the zero page start as zero
+                s.push_str("        lda #0\n        sta $01,x\n");
+            }
+            s.push_str("        dex\n        bne @save\n");
+        }
+        if sp {
+            bss.push(("rt_sp".into(), 1));
+            s.push_str("        tsx\n        stx rt_sp\n");
+            e.push_str("        ldx rt_sp\n        txs\n");
+        }
+        if irq {
+            e.push_str("        sei\n");
+            saved.push(("$0314", "rt_irqsave"));
+            saved.push(("$0315", "rt_irqsave+1"));
+            bss.push(("rt_irqsave".into(), 2));
+        }
+        if port {
+            saved.push(("$01", "rt_port"));
+            bss.push(("rt_port".into(), 1));
+        }
+        if vic {
+            for (r, l) in [("$dd00", "rt_dd00"), ("$d018", "rt_d018"), ("$d011", "rt_d011"), ("$d016", "rt_d016"), ("$d015", "rt_d015")] {
+                saved.push((r, l));
+                bss.push((l.into(), 1));
+            }
+        }
+        for (r, l) in &saved {
+            let _ = writeln!(s, "        lda {}\n        sta {}", r, l);
+            let _ = writeln!(e, "        lda {}\n        sta {}", l, r);
+        }
+        if irq {
+            e.push_str("        lda #0\n        sta $d01a\n        lda #$ff\n        sta $d019\n        lda #$81\n        sta $dc0d\n");
+        }
+        if sid {
+            e.push_str("        lda #0\n        sta $d404\n        sta $d40b\n        sta $d412\n        sta $d418\n");
+        }
+        if irq {
+            e.push_str("        cli\n");
+        }
+        if zpn > 0 {
+            let _ = writeln!(e, "        ldx #{}", zpn);
+            e.push_str("@rest:  lda rt_zpsave-1,x\n        sta $01,x\n        dex\n        bne @rest\n");
+        }
+        if zero > 0 && zero <= 255 {
+            let _ = writeln!(s, "        lda #0\n        ldx #{}\n@zero:  sta __bss-1,x\n        dex\n        bne @zero", zero);
+        } else if zero > 0 {
+            // whole pages from the top down, then the rest of the first page
+            let _ = writeln!(s, "        lda #<__bss\n        sta zp_ptr0\n        lda #>(__bss+{})\n        sta zp_ptr0+1", zero & !0xff);
+            let _ = writeln!(s, "        lda #0\n        ldx #{}\n        ldy #{}", (zero >> 8) + 1, zero & 0xff);
+            s.push_str("        beq @zpage\n@zero:  dey\n        sta (zp_ptr0),y\n        bne @zero\n@zpage: dec zp_ptr0+1\n        dex\n        bne @zero\n");
+        }
+        for l in inits {
+            let _ = writeln!(s, "        jsr {}", l);
+        }
+        if e.is_empty() {
+            // nothing to restore: main returns to BASIC itself
+            let _ = writeln!(s, "        jmp {}\nrt_exit:\n        rts", main);
+        } else {
+            let _ = writeln!(s, "        jsr {}", main);
+            s.push_str("; rt_exit returns to BASIC from anywhere (also from sys.Exit).\nrt_exit:\n");
+            s.push_str(&e);
+            s.push_str("        rts\n");
+        }
+        s
     }
 
     fn check_recursion(&self) -> Result<()> {
@@ -561,14 +1015,15 @@ impl<'a> Gen<'a> {
         let mut roots: Vec<String> = inits.to_vec();
         roots.push(self.frames[&main_inst].label.clone());
         let main_set = self.reach(&roots);
-        let mut handlers: Vec<String> = self.addr_taken.iter().filter_map(|i| self.frames.get(i)).map(|f| f.label.clone()).collect();
+        let mut handlers: Vec<String> = self.addr_taken.iter().chain(self.go_targets.iter()).filter_map(|i| self.frames.get(i)).map(|f| f.label.clone()).collect();
         handlers.sort();
+        handlers.dedup();
         for h in handlers {
             let mut shared: Vec<String> = self.reach(std::slice::from_ref(&h)).into_iter().filter(|l| main_set.contains(l)).collect();
             shared.sort();
             if !shared.is_empty() {
                 self.warnings.push(format!(
-                    "{} is used as a function value and shares {} with the main program; if it runs in an interrupt, the static frames of these functions can be overwritten",
+                    "{} is used as a function value or goroutine and shares {} with the main program; if it runs in an interrupt or as a goroutine, the static frames of these functions can be overwritten (call them with interrupts disabled, sys.Sei/sys.Cli, or from one side only)",
                     h,
                     shared.join(", ")
                 ));
@@ -731,9 +1186,9 @@ impl<'a> Gen<'a> {
 
     // ---- functions ----
 
-    fn gen_package_init(&mut self, pid: PkgId, label: &str) -> Result<String> {
+    fn gen_package_init(&mut self, pid: PkgId, label: &str) -> Result<()> {
         let body = self.p.pkgs[pid].init_body.clone();
-        let fi = FrameInfo { label: label.to_string(), asm: false, param_offs: vec![], arg_bytes: 0, ret_off: 0, ret_size: 0, size: 0, tmp: 0 };
+        let fi = FrameInfo { label: label.to_string(), asm: false, param_offs: vec![], arg_bytes: 0, ret_off: 0, ret_size: 0, size: 0, tmp: 0, objects: vec![] };
         let mut f = F::new(self, body, fi, None, true);
         let _ = writeln!(f.w, "\n; ---- {} init ----\n{}:", f.g.p.pkgs[pid].path, label);
         for gi in f.g.p.pkgs[pid].inits.clone() {
@@ -775,10 +1230,11 @@ impl<'a> Gen<'a> {
         let (fr, code) = f.finish();
         self.frames.insert(usize::MAX - pid, fr.clone());
         self.callees.entry(fr.label.clone()).or_default();
-        Ok(peephole(&code))
+        self.funcs_out.push((fr.label.clone(), code, None));
+        Ok(())
     }
 
-    fn gen_func(&mut self, i: InstId) -> Result<String> {
+    fn gen_func(&mut self, i: InstId) -> Result<()> {
         let inst = &self.p.insts[i];
         let body = inst.body.clone().unwrap();
         let fi = self.frames[&i].clone();
@@ -793,15 +1249,25 @@ impl<'a> Gen<'a> {
             let sz = f.g.p.size(f.g.p.vars[*v].ty);
             f.vars.insert(*v, Opnd::mem(&format!("{}__f", fi.label), fi.param_offs[k] as i32, sz));
         }
+        for (k, v) in body.params.iter().enumerate() {
+            let sz = f.g.p.size(f.g.p.vars[*v].ty);
+            f.objects.push((false, fi.param_offs[k], sz));
+        }
         let mut off = fi.ret_off;
         for v in &body.results {
             let sz = f.g.p.size(f.g.p.vars[*v].ty);
             let o = Opnd::mem(&format!("{}__f", fi.label), off as i32, sz);
             f.vars.insert(*v, o.clone());
             f.rets.push(o);
+            f.objects.push((false, off, sz));
             off += sz;
         }
         f.frame_size = fi.arg_bytes + fi.ret_size;
+        // arguments that arrive in registers
+        let regs = ["sta", "stx", "sty"];
+        for k in 0..fi.arg_regs() {
+            f.ins(format!("{} {}", regs[k as usize], sym_expr(&format!("{}__f", fi.label), k as i32)));
+        }
         if body.named_results {
             for r in f.rets.clone() {
                 f.zero(&r, r.size);
@@ -809,15 +1275,73 @@ impl<'a> Gen<'a> {
         }
         let decl = f.g.p.func_decl(f.g.p.insts[i].func).clone();
         if let Some(b) = &decl.body {
+            f.find_escaping(&b.stmts);
             f.stmts(&b.stmts)?;
         }
-        f.ins("rts");
+        f.ret();
         let (fr, code) = f.finish();
+        self.funcs_out.push((fr.label.clone(), code, Some(i)));
         self.frames.insert(i, fr);
-        Ok(peephole(&code))
+        Ok(())
     }
 }
 
+
+/// The names a section of assembly defines: labels and equates.
+fn section_names(sec: &str) -> Vec<String> {
+    let mut names = vec![];
+    for l in sec.lines() {
+        let l = l.split(';').next().unwrap_or("");
+        if l.starts_with(char::is_whitespace) || l.starts_with('@') || l.starts_with('.') {
+            continue;
+        }
+        let name: String = l.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        let rest = l[name.len()..].trim_start();
+        if is_ident(&name) && (rest.starts_with(':') || rest.starts_with('=')) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn is_ident(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !s.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// How often the text contains the name as a whole word.
+fn count_word(text: &str, name: &str) -> usize {
+    let b = text.as_bytes();
+    let mut from = 0;
+    let mut n = 0;
+    while let Some(k) = text[from..].find(name) {
+        let at = from + k;
+        let end = at + name.len();
+        let before = at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_');
+        let after = end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_');
+        if !before && !after {
+            n += 1;
+        }
+        from = end;
+    }
+    n
+}
+
+/// Whether the text contains the name as a whole word.
+fn has_word(text: &str, name: &str) -> bool {
+    let b = text.as_bytes();
+    let mut from = 0;
+    while let Some(k) = text[from..].find(name) {
+        let at = from + k;
+        let end = at + name.len();
+        let before = at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_');
+        let after = end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_');
+        if !before && !after {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
 
 fn write_bytes(w: &mut String, bytes: &[String]) {
     let zero = |b: &String| b.is_empty() || b == "$00" || b == "0";
@@ -865,6 +1389,11 @@ pub struct F<'g, 'a> {
     last_line: String,
     is_init: bool,
     fallthrough: Vec<Option<String>>,
+    objects: Vec<(bool, u32, u32)>,
+    /// locals whose address is taken: they get storage of their own
+    escaping: HashSet<VarId>,
+    /// 16-bit loop counters that stay in 0..=255: one byte in memory
+    narrow: HashSet<VarId>,
 }
 
 impl<'g, 'a> F<'g, 'a> {
@@ -886,6 +1415,9 @@ impl<'g, 'a> F<'g, 'a> {
             last_line: String::new(),
             is_init,
             fallthrough: vec![],
+            objects: vec![],
+            escaping: HashSet::new(),
+            narrow: HashSet::new(),
         }
     }
 
@@ -893,6 +1425,7 @@ impl<'g, 'a> F<'g, 'a> {
         let mut fi = self.fi.clone();
         fi.size = self.frame_size + self.tmp_max;
         fi.tmp = self.tmp_max;
+        fi.objects = self.objects;
         (fi, self.w)
     }
 
@@ -930,12 +1463,14 @@ impl<'g, 'a> F<'g, 'a> {
 
     fn alloc(&mut self, size: u32) -> Opnd {
         let o = Opnd::mem(&self.frame_label(), self.frame_size as i32, size);
+        self.objects.push((false, self.frame_size, size));
         self.frame_size += size;
         o
     }
 
     fn temp(&mut self, size: u32) -> Opnd {
         let o = Opnd::mem(&format!("{}__t", self.fi.label), self.tmp as i32, size);
+        self.objects.push((true, self.tmp, size));
         self.tmp += size;
         self.tmp_max = self.tmp_max.max(self.tmp);
         o
@@ -984,16 +1519,170 @@ impl<'g, 'a> F<'g, 'a> {
         if let Some(o) = self.vars.get(&v) {
             return o.clone();
         }
-        let sz = self.size(self.g.p.vars[v].ty);
-        let o = self.alloc(sz);
+        let ty = self.g.p.vars[v].ty;
+        let sz = if self.narrow.contains(&v) { 1 } else { self.size(ty) };
+        let big = match self.g.p.types.under_type(ty) {
+            Type::Array(..) => sz > 4,
+            Type::Struct(_) => sz > 8,
+            _ => false,
+        };
+        let o = if big || self.escaping.contains(&v) {
+            let l = self.g.unique(&format!("{}__h", self.fi.label));
+            self.g.bss.push((l.clone(), sz));
+            Opnd::mem(&l, 0, sz)
+        } else {
+            self.alloc(sz)
+        };
         self.vars.insert(v, o.clone());
         o
+    }
+
+    fn is_narrow(&self, e: &Expr) -> bool {
+        if self.narrow.is_empty() {
+            return false;
+        }
+        match (&strip_paren(e).kind, self.info(e).kind) {
+            (ExprKind::Ident(_), Kind::Var(v)) => self.narrow.contains(&v),
+            _ => false,
+        }
+    }
+
+    /// The size of what an assignment to e writes.
+    fn lsize(&self, e: &Expr) -> u32 {
+        if self.is_narrow(e) {
+            1
+        } else {
+            self.size(self.ty(e))
+        }
+    }
+
+    /// for i := c0; i < c1; i++ with a 16-bit counter that the body does
+    /// not change and that stays in 0..=255: the counter is kept in one
+    /// byte (its high byte is always 0).
+    fn narrow_counter(&mut self, init: Option<&Stmt>, cond: Option<&Expr>, post: Option<&Stmt>, body: &Block) {
+        let (Some(Stmt::Assign { lhs, op: ":=", rhs, .. }), Some(cond), Some(post)) = (init, cond, post) else { return };
+        if lhs.len() != 1 || rhs.len() != 1 {
+            return;
+        }
+        let Kind::Var(v) = self.info(&lhs[0]).kind else { return };
+        let ty = self.g.p.vars[v].ty;
+        // (a named type could have methods that take the counter's address)
+        if self.g.p.vars[v].global || self.size(ty) != 2 || !matches!(self.g.p.types.get(ty), Type::Basic(b) if b.is_integer()) {
+            return;
+        }
+        let konst = |f: &Self, e: &Expr| f.info(e).val.and_then(|x| x.int());
+        let is_v = |f: &Self, e: &Expr| matches!((&strip_paren(e).kind, f.info(e).kind), (ExprKind::Ident(_), Kind::Var(w)) if w == v);
+        let Some(start) = konst(self, &rhs[0]) else { return };
+        let ExprKind::Binary(cop, cx, cy) = &strip_paren(cond).kind else { return };
+        if !is_v(self, cx) {
+            return;
+        }
+        let Some(bound) = konst(self, cy) else { return };
+        // the step: positive counts up
+        let step = match post {
+            Stmt::IncDec { x, inc, .. } if is_v(self, x) => {
+                if *inc {
+                    1
+                } else {
+                    -1
+                }
+            }
+            Stmt::Assign { lhs, op, rhs, .. } if lhs.len() == 1 && rhs.len() == 1 && is_v(self, &lhs[0]) && (*op == "+=" || *op == "-=") => match konst(self, &rhs[0]) {
+                Some(k) if k > 0 => {
+                    if *op == "+=" {
+                        k
+                    } else {
+                        -k
+                    }
+                }
+                _ => return,
+            },
+            _ => return,
+        };
+        // the largest and smallest value the counter can get
+        let ok = match *cop {
+            "<" => step > 0 && bound - 1 + step <= 255,
+            "<=" => step > 0 && bound + step <= 255,
+            "!=" => (step == 1 && start <= bound && bound <= 255) || (step == -1 && start >= bound && bound >= 0),
+            ">" => step < 0 && bound + 1 + step >= 0,
+            ">=" => step < 0 && bound + step >= 0,
+            _ => false,
+        };
+        if !ok || !(0..=255).contains(&start) || !(0..=255).contains(&bound) || self.escaping.contains(&v) || self.vars.contains_key(&v) {
+            return;
+        }
+        // the body must leave the counter alone
+        let mut written = false;
+        walk_lhs(&body.stmts, &mut |e: &Expr| {
+            if is_v(self, e) {
+                written = true;
+            }
+        });
+        if !written {
+            self.narrow.insert(v);
+        }
+    }
+
+    /// The local variable that an addressable expression is part of.
+    fn root_var(&self, e: &Expr) -> Option<VarId> {
+        let e = strip_paren(e);
+        match &e.kind {
+            ExprKind::Ident(_) => match self.info(e).kind {
+                Kind::Var(v) if !self.g.p.vars[v].global => Some(v),
+                _ => None,
+            },
+            ExprKind::Selector(x, _) => match self.body.sels.get(&e.id) {
+                Some(Sel::Field(steps)) if steps.iter().all(|s| !s.deref) => self.root_var(x),
+                _ => None,
+            },
+            ExprKind::Index(x, _) => match self.g.p.types.under_type(self.ty(x)) {
+                Type::Array(..) => self.root_var(x),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Finds the locals whose address is taken with & or by slicing: a
+    /// pointer to them may be used after the function has returned, when
+    /// its frame belongs to another function.
+    fn find_escaping(&mut self, stmts: &[Stmt]) {
+        let mut found = vec![];
+        walk_stmts(stmts, &mut |e: &Expr| match &e.kind {
+            ExprKind::Unary("&", x) => found.push((**x).clone()),
+            ExprKind::Slice { x, .. } => found.push((**x).clone()),
+            _ => {}
+        });
+        for x in found {
+            let slice_of_array = matches!(self.g.p.types.under_type(self.ty(&x)), Type::Array(..));
+            let amp = !matches!(strip_paren(&x).kind, ExprKind::Composite { .. });
+            if slice_of_array || amp {
+                if let Some(v) = self.root_var(&x) {
+                    self.escaping.insert(v);
+                }
+            }
+        }
+    }
+
+    /// Returns: the results go to A, X, Y when they fit.
+    fn ret(&mut self) {
+        let n = self.fi.ret_regs();
+        if n > 0 {
+            let r = Opnd::mem(&self.frame_label(), self.fi.ret_off as i32, n);
+            let regs = ["lda", "ldx", "ldy"];
+            for k in (0..n).rev() {
+                self.ins(format!("{} {}", regs[k as usize], r.addr(k)));
+            }
+        }
+        self.ins("rts");
     }
 
     // ---- data movement (ported from the Go implementation) ----
 
     fn copy(&mut self, dst: &Opnd, src: &Opnd, n: u32) {
-        if n == 0 || (dst.same(src) && dst.size == src.size) {
+        // (a hardware register is read and written even if it is the same one:
+        // that acknowledges an interrupt)
+        if n == 0 || (dst.same(src) && dst.size == src.size && !self.volatile(dst)) {
             return;
         }
         if n > 16 && src.kind == K::Mem {
@@ -1016,6 +1705,11 @@ impl<'g, 'a> F<'g, 'a> {
                 last.clear();
             }
         }
+    }
+
+    /// Whether the operand is a hardware register (//c64:at, or an address).
+    fn volatile(&self, o: &Opnd) -> bool {
+        o.kind == K::Mem && (o.sym.starts_with('$') || self.g.at_syms.contains_key(&o.sym))
     }
 
     fn copy_loop(&mut self, dst: &Opnd, src: &Opnd, n: u32) {
@@ -1133,6 +1827,13 @@ impl<'g, 'a> F<'g, 'a> {
 
     fn add(&mut self, dst: &Opnd, x: &Opnd, y: &Opnd, n: u32) {
         let (x, y) = if x.is_const() && !y.is_const() { (y, x) } else { (x, y) };
+        if let (Some(a), Some(b)) = (Self::imm_value(x, n), Self::imm_value(y, n)) {
+            self.copy(dst, &Opnd::imm(a.wrapping_add(b) as i128, n), n);
+            return;
+        }
+        if self.step(dst, x, y, n, true) {
+            return;
+        }
         self.ins("clc");
         for i in 0..n {
             self.ins(format!("lda {}", x.b(i)));
@@ -1141,7 +1842,63 @@ impl<'g, 'a> F<'g, 'a> {
         }
     }
 
+    /// x += c and x -= c in place, for a constant below 256: inc and dec,
+    /// or one addition and a carry into the high byte.
+    fn step(&mut self, dst: &Opnd, x: &Opnd, y: &Opnd, n: u32, add: bool) -> bool {
+        if !(dst.same(x) && dst.size >= n && x.size >= n) || n > 2 || y.kind != K::Imm {
+            return false;
+        }
+        let (Some(c), hi) = (y.imm_byte(0), y.imm_byte(1)) else { return false };
+        if n == 2 && hi != Some(0) {
+            return false;
+        }
+        if c == 0 {
+            return true;
+        }
+        if c == 1 && n == 1 {
+            self.ins(format!("{} {}", if add { "inc" } else { "dec" }, dst.addr(0)));
+            return true;
+        }
+        if c == 1 && add {
+            let l = self.new_label();
+            self.ins(format!("inc {}", dst.addr(0)));
+            self.ins(format!("bne {}", l));
+            self.ins(format!("inc {}", dst.addr(1)));
+            self.label(&l);
+            return true;
+        }
+        self.ins(if add { "clc" } else { "sec" });
+        self.ins(format!("lda {}", dst.addr(0)));
+        self.ins(format!("{} #${:02x}", if add { "adc" } else { "sbc" }, c));
+        self.ins(format!("sta {}", dst.addr(0)));
+        if n == 2 {
+            let l = self.new_label();
+            self.ins(format!("{} {}", if add { "bcc" } else { "bcs" }, l));
+            self.ins(format!("{} {}", if add { "inc" } else { "dec" }, dst.addr(1)));
+            self.label(&l);
+        }
+        true
+    }
+
+    fn imm_value(o: &Opnd, n: u32) -> Option<u64> {
+        if o.kind != K::Imm || n > 8 {
+            return None;
+        }
+        let mut v = 0u64;
+        for i in 0..n {
+            v |= (o.imm_byte(i)? as u64) << (8 * i);
+        }
+        Some(v)
+    }
+
     fn sub(&mut self, dst: &Opnd, x: &Opnd, y: &Opnd, n: u32) {
+        if let (Some(a), Some(b)) = (Self::imm_value(x, n), Self::imm_value(y, n)) {
+            self.copy(dst, &Opnd::imm(a.wrapping_sub(b) as i128, n), n);
+            return;
+        }
+        if self.step(dst, x, y, n, false) {
+            return;
+        }
         self.ins("sec");
         for i in 0..n {
             self.ins(format!("lda {}", x.b(i)));
@@ -1207,9 +1964,7 @@ impl<'g, 'a> F<'g, 'a> {
                 self.ins(format!("sta {}", dst.addr(iu)));
                 i -= 1;
             }
-            for _ in 0..r {
-                self.shift1(dst, q, n, true, false);
-            }
+            self.shift_n(dst, q, n, r, true, false);
             return;
         }
         for i in 0..n - q {
@@ -1226,8 +1981,23 @@ impl<'g, 'a> F<'g, 'a> {
                 }
             }
         }
+        self.shift_n(&dst.shift(0, n - q), 0, n - q, r, false, signed);
+    }
+
+    /// r shifts by one bit of the bytes lo..n: in a loop if that is shorter.
+    fn shift_n(&mut self, dst: &Opnd, lo: u32, n: u32, r: u32, left: bool, signed: bool) {
+        let bytes = n - lo;
+        if r >= 4 && bytes >= 2 {
+            let l = self.new_label();
+            self.ins(format!("ldx #{}", r));
+            self.label(&l);
+            self.shift1(dst, lo, n, left, signed);
+            self.ins("dex");
+            self.ins(format!("bne {}", l));
+            return;
+        }
         for _ in 0..r {
-            self.shift1(&dst.shift(0, n - q), 0, n - q, false, signed);
+            self.shift1(dst, lo, n, left, signed);
         }
     }
 
@@ -1289,12 +2059,27 @@ impl<'g, 'a> F<'g, 'a> {
                 self.shift_const(dst, y, n, k, true, false);
                 return Ok(());
             }
+            if n == 1 {
+                self.copy(&Opnd::mem("rt_a", 0, 1), x, 1);
+                self.copy(&Opnd::mem("rt_b", 0, 1), y, 1);
+                self.ins("jsr rt_mul8");
+                self.copy(dst, &Opnd::mem("rt_r", 0, 1), 1);
+                return Ok(());
+            }
             let xa = self.widen(x, signed, w);
             let yb = self.widen(y, signed, w);
             self.copy(&Opnd::mem("rt_a", 0, w), &xa, w);
             self.copy(&Opnd::mem("rt_b", 0, w), &yb, w);
             self.ins(format!("jsr rt_mul{}", w * 8));
             self.copy(dst, &Opnd::mem("rt_r", 0, w), n);
+            return Ok(());
+        }
+        if n == 1 && !signed {
+            self.copy(&Opnd::mem("rt_a", 0, 1), x, 1);
+            self.copy(&Opnd::mem("rt_b", 0, 1), y, 1);
+            self.ins("jsr rt_divu8");
+            let r = if op == "/" { "rt_a" } else { "rt_r" };
+            self.copy(dst, &Opnd::mem(r, 0, 1), 1);
             return Ok(());
         }
         if !signed {
@@ -1384,7 +2169,14 @@ impl<'g, 'a> F<'g, 'a> {
         }
         let n = self.size(ty).max(x.size.min(y.size)).max(1);
         let n = if self.size(ty) == 0 { x.size.max(y.size) } else { n };
-        let s = self.signed(ty);
+        let mut s = self.signed(ty);
+        // high bytes that are zero on both sides need no comparison, and
+        // what is left is not negative
+        let mut n = n;
+        while n > 1 && x.imm_byte(n - 1) == Some(0) && y.imm_byte(n - 1) == Some(0) {
+            n -= 1;
+            s = false;
+        }
         match op {
             "==" => self.eq_branch(x, y, n, t, f),
             "!=" => self.eq_branch(x, y, n, f, t),
@@ -1436,10 +2228,25 @@ impl<'g, 'a> F<'g, 'a> {
         Ok(())
     }
 
+    /// Whether evaluating e runs code that can change variables: a call of
+    /// a function (conversions, len and cap are not).
+    fn has_call(&self, e: &Expr) -> bool {
+        let mut found = false;
+        walk_expr(e, &mut |x: &Expr| {
+            if let ExprKind::Call { .. } = &x.kind {
+                match self.body.calls.get(&x.id) {
+                    Some(CallKind::Conversion) | Some(CallKind::Builtin(Builtin::Len)) | Some(CallKind::Builtin(Builtin::Cap)) => {}
+                    _ => found = true,
+                }
+            }
+        });
+        found
+    }
+
     /// Copies a memory operand into a temporary if evaluating `later` may
     /// change it (a call).
     fn stable(&mut self, o: Opnd, later: &Expr) -> Opnd {
-        if o.kind == K::Mem && has_call(later) && !o.sym.ends_with("__t") {
+        if o.kind == K::Mem && self.has_call(later) && !o.sym.ends_with("__t") {
             let t = self.temp(o.size);
             self.copy(&t, &o, o.size);
             return t;
@@ -1745,6 +2552,9 @@ impl<'g, 'a> F<'g, 'a> {
         if self.is_addressable(e) {
             let size = self.size(info.ty);
             let a = self.addr(e)?;
+            if self.is_narrow(e) {
+                return Ok(Opnd::parts(vec![a.as_mem(1), Opnd::imm(0, size - 1)]));
+            }
             if a.is_static() && a.idx.is_none() {
                 return Ok(a.as_mem(size));
             }
@@ -1825,7 +2635,13 @@ impl<'g, 'a> F<'g, 'a> {
             self.call(strip_paren(e))?;
             return Ok(());
         }
-        self.val(e)?;
+        let o = self.val(e)?;
+        if self.volatile(&o) {
+            // reading a hardware register can be the point (_ = hw.CIA1.ICR)
+            for i in 0..o.size {
+                self.ins(format!("lda {}", o.b(i)));
+            }
+        }
         Ok(())
     }
 
@@ -1892,6 +2708,41 @@ impl<'g, 'a> F<'g, 'a> {
         let t = self.ty(e);
         let n = self.size(t);
         let signed = self.signed(t);
+        if op == "*" && n == 4 {
+            // two 16-bit values for a 32-bit product
+            if let (Some((xe, xs)), Some((ye, ys))) = (self.narrow16(x), self.narrow16(y)) {
+                let pow2 = |f: &Self, e: &Expr| f.info(e).val.and_then(|v| v.int()).is_some_and(|v| v > 0 && v & (v - 1) == 0);
+                // an unsigned 16-bit value does not fit the signed routine
+                let wide_unsigned = |f: &Self, e: &Expr, s: bool| !s && f.info(e).val.is_none() && f.size(f.ty(e)) == 2;
+                let mixed = (xs || ys) && (wide_unsigned(self, xe, xs) || wide_unsigned(self, ye, ys));
+                if !pow2(self, x) && !pow2(self, y) && !mixed {
+                    let xo = self.val(xe)?;
+                    let xo = self.stable(xo, ye);
+                    let xo = self.widen(&xo, xs, 2);
+                    let yo = self.val(ye)?;
+                    let yo = self.widen(&yo, ys, 2);
+                    self.copy(&Opnd::mem("rt_a", 0, 2), &xo, 2);
+                    self.copy(&Opnd::mem("rt_b", 0, 2), &yo, 2);
+                    self.ins(if xs || ys { "jsr rt_mul16s" } else { "jsr rt_mul16u" });
+                    self.copy(dst, &Opnd::mem("rt_r", 0, 4), 4);
+                    return Ok(());
+                }
+            }
+        }
+        if (op == "+" || op == "-") && n <= 4 {
+            if let (Some(c2), ExprKind::Binary(op1, a, c1e)) = (self.info(y).val.and_then(|v| v.int()), &strip_paren(x).kind) {
+                if (*op1 == "+" || *op1 == "-") && self.info(x).val.is_none() && self.ty(a) == t {
+                    if let Some(c1) = self.info(c1e).val.and_then(|v| v.int()) {
+                        // (a op1 c1) op c2: one addition of the sum
+                        let k = (if *op1 == "+" { c1 } else { -c1 }) + (if op == "+" { c2 } else { -c2 });
+                        let ao = self.val(a)?;
+                        let mask = (1i128 << (8 * n)) - 1;
+                        self.add(dst, &ao, &Opnd::imm(k & mask, n), n);
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let xo = self.val(x)?;
         let xo = self.stable(xo, y);
         if op == "<<" || op == ">>" {
@@ -1944,6 +2795,26 @@ impl<'g, 'a> F<'g, 'a> {
             _ => return err(e.pos, format!("operator {} is not supported", op)),
         }
         Ok(())
+    }
+
+    /// An operand of a 32-bit multiplication that is a 16-bit value: a
+    /// conversion from a smaller type, or a constant. Returns the value
+    /// and whether it is signed.
+    fn narrow16<'e>(&self, e: &'e Expr) -> Option<(&'e Expr, bool)> {
+        let e = strip_paren(e);
+        if let Some(v) = self.info(e).val.and_then(|v| v.int()) {
+            return if (0..=0x7fff).contains(&v) { Some((e, false)) } else { None };
+        }
+        let ExprKind::Call { args, .. } = &e.kind else { return None };
+        if !matches!(self.body.calls.get(&e.id), Some(CallKind::Conversion)) {
+            return None;
+        }
+        let from = self.ty(&args[0]);
+        let b = self.g.p.types.basic_of(from)?;
+        if !b.is_integer() || self.size(from) > 2 || self.info(&args[0]).val.is_some() {
+            return None;
+        }
+        Some((&args[0], self.signed(from)))
     }
 
     fn unary_into(&mut self, op: &str, x: &Expr, dst: &Opnd, t: TypeId) -> Result<()> {
@@ -2019,7 +2890,8 @@ impl<'g, 'a> F<'g, 'a> {
             }
             Type::Array(n, et) => {
                 let es = self.size(et);
-                if (elts.len() as u64) < n || elts.iter().any(|el| el.key.is_some()) {
+                let cleared = (elts.len() as u64) < n || elts.iter().any(|el| el.key.is_some());
+                if cleared {
                     self.zero(dst, dst.size);
                 }
                 let mut next = 0u32;
@@ -2027,7 +2899,8 @@ impl<'g, 'a> F<'g, 'a> {
                     if let Some(k) = &el.key {
                         next = self.info(k).val.and_then(|v| v.int()).unwrap_or(0) as u32;
                     }
-                    if !self.info(&el.value).val.as_ref().is_some_and(|v| matches!(v, ConstVal::Int(0) | ConstVal::Bool(false))) {
+                    // zero elements need no code if the array was cleared
+                    if !cleared || !self.info(&el.value).val.as_ref().is_some_and(|v| matches!(v, ConstVal::Int(0) | ConstVal::Bool(false))) {
                         self.val_into(&el.value, &dst.shift(next * es, es))?;
                     }
                     next += 1;
@@ -2149,26 +3022,10 @@ impl<'g, 'a> F<'g, 'a> {
                 Ok(Some(tmp))
             }
             Some(CallKind::Builtin(b)) => self.builtin(e, b, args),
-            Some(CallKind::Static(i)) => self.static_call(e, i, None, args),
+            Some(CallKind::Static(i)) => self.static_call(e, i, None, args, false),
             Some(CallKind::Method(i, mode)) => {
-                let ExprKind::Selector(x, _) = &strip_paren(fun).kind else { unreachable!() };
-                let recv = match mode {
-                    RecvMode::Value => self.val(x)?,
-                    RecvMode::AddrOf => {
-                        let a = self.addr(x)?;
-                        self.addr_value(&a)
-                    }
-                    RecvMode::Deref => {
-                        let p = self.val(x)?;
-                        let rt = self.g.p.funcs[self.g.p.insts[i].func].recv.unwrap();
-                        let n = self.size(rt);
-                        let t = self.temp(n);
-                        self.load(&t, &Amode::of_ptr(p), n);
-                        t
-                    }
-                };
-                let recv = self.stable(recv, e);
-                self.static_call(e, i, Some(recv), args)
+                let recv = self.receiver(e, fun, i, mode)?;
+                self.static_call(e, i, Some(recv), args, false)
             }
             Some(CallKind::Dynamic) => {
                 let ft = self.ty(fun);
@@ -2185,10 +3042,58 @@ impl<'g, 'a> F<'g, 'a> {
         }
     }
 
-    fn static_call(&mut self, e: &Expr, i: InstId, recv: Option<Opnd>, args: &[Expr]) -> Result<Option<Opnd>> {
+    fn receiver(&mut self, e: &Expr, fun: &Expr, i: InstId, mode: RecvMode) -> Result<Opnd> {
+        let ExprKind::Selector(x, _) = &strip_paren(fun).kind else { unreachable!() };
+        let recv = match mode {
+            RecvMode::Value => self.val(x)?,
+            RecvMode::AddrOf => {
+                let a = self.addr(x)?;
+                self.addr_value(&a)
+            }
+            RecvMode::Deref => {
+                let p = self.val(x)?;
+                let rt = self.g.p.funcs[self.g.p.insts[i].func].recv.unwrap();
+                let n = self.size(rt);
+                let t = self.temp(n);
+                self.load(&t, &Amode::of_ptr(p), n);
+                t
+            }
+        };
+        Ok(self.stable(recv, e))
+    }
+
+    /// A call, or with `go` the start of the function as a goroutine.
+    fn static_call(&mut self, e: &Expr, i: InstId, recv: Option<Opnd>, args: &[Expr], go: bool) -> Result<Option<Opnd>> {
         let fr = self.g.frame(i);
-        self.note_call(i);
+        if go {
+            if fr.asm {
+                return err(e.pos, "go needs a function written in Go");
+            }
+            self.g.threads.insert(i);
+            self.g.go_targets.insert(i);
+            self.g.uses_go = true;
+        } else {
+            self.note_call(i);
+        }
         let sig = self.g.p.insts[i].sig.clone();
+        // Without a call in the arguments nothing can change the callee's
+        // argument block or frame while they are evaluated: they are
+        // computed in place.
+        let in_regs = fr.arg_regs() > 0 || fr.arg_bytes == 0;
+        if !go && !in_regs && args.len() == sig.params.len() && !args.iter().any(|a| self.has_call(a)) {
+            let base = if fr.asm { format!("{}__args", fr.label) } else { format!("{}__f", fr.label) };
+            let mut k = 0;
+            if let Some(r) = &recv {
+                self.copy(&Opnd::mem(&base, fr.param_offs[0] as i32, r.size), r, r.size);
+                k = 1;
+            }
+            for (j, a) in args.iter().enumerate() {
+                let n = self.size(sig.params[j]);
+                let dst = Opnd::mem(&base, fr.param_offs[k + j] as i32, n);
+                self.val_into(a, &dst)?;
+            }
+            return self.finish_call(&fr);
+        }
         // evaluate all arguments before writing the callee's frame
         let mut ops: Vec<Opnd> = vec![];
         if let Some(r) = recv {
@@ -2204,7 +3109,7 @@ impl<'g, 'a> F<'g, 'a> {
         } else {
             for (k, a) in args.iter().enumerate() {
                 let o = self.val(a)?;
-                let o = if k + 1 < args.len() && args[k + 1..].iter().any(has_call) && o.kind == K::Mem && !o.sym.ends_with("__t") {
+                let o = if k + 1 < args.len() && args[k + 1..].iter().any(|a| self.has_call(a)) && o.kind == K::Mem && !o.sym.ends_with("__t") {
                     let t = self.temp(o.size);
                     self.copy(&t, &o, o.size);
                     t
@@ -2214,53 +3119,62 @@ impl<'g, 'a> F<'g, 'a> {
                 ops.push(o);
             }
         }
-        if fr.asm {
+        let frame = format!("{}__f", fr.label);
+        if go && fr.arg_regs() > 0 {
+            self.copy(&Opnd::mem("rt_jvec", 0, 2), &Opnd::sym(&fr.label, 0), 2);
+        }
+        if fr.arg_regs() > 0 || fr.arg_bytes == 0 {
             let mut bytes = vec![];
             for o in &ops {
                 for k in 0..o.size {
                     bytes.push(o.b(k));
                 }
             }
-            if bytes.len() <= 3 {
-                let regs = ["lda", "ldx", "ldy"];
-                for k in (0..bytes.len()).rev() {
-                    self.ins(format!("{} {}", regs[k], bytes[k]));
-                }
-            } else {
-                let mut off = 0;
-                let lbl = format!("{}__args", fr.label);
-                for o in &ops {
-                    self.copy(&Opnd::mem(&lbl, off as i32, o.size), o, o.size);
-                    off += o.size;
-                }
+            let regs = ["lda", "ldx", "ldy"];
+            for k in (0..bytes.len()).rev() {
+                self.ins(format!("{} {}", regs[k], bytes[k]));
             }
-            self.ins(format!("jsr {}", fr.label));
-            if fr.ret_size == 0 {
-                return Ok(None);
+        } else if fr.asm {
+            let mut off = 0;
+            let lbl = format!("{}__args", fr.label);
+            for o in &ops {
+                self.copy(&Opnd::mem(&lbl, off as i32, o.size), o, o.size);
+                off += o.size;
             }
-            let t = self.temp(fr.ret_size);
-            if fr.ret_size <= 3 {
-                let regs = ["sta", "stx", "sty"];
-                for k in 0..fr.ret_size {
-                    self.ins(format!("{} {}", regs[k as usize], t.addr(k)));
-                }
-            } else {
-                self.copy(&t, &Opnd::mem(&format!("{}__res", fr.label), 0, fr.ret_size), fr.ret_size);
+        } else {
+            for (k, o) in ops.iter().enumerate() {
+                let n = o.size;
+                self.copy(&Opnd::mem(&frame, fr.param_offs[k] as i32, n), o, n);
             }
-            let _ = e;
-            return Ok(Some(t));
         }
+        if go {
+            if fr.arg_regs() == 0 {
+                self.copy(&Opnd::mem("rt_jvec", 0, 2), &Opnd::sym(&fr.label, 0), 2);
+            }
+            self.ins("jsr rt_go");
+            return Ok(None);
+        }
+        self.finish_call(&fr)
+    }
+
+    /// The call itself and the result in a temporary.
+    fn finish_call(&mut self, fr: &FrameInfo) -> Result<Option<Opnd>> {
         let frame = format!("{}__f", fr.label);
-        for (k, o) in ops.iter().enumerate() {
-            let n = o.size;
-            self.copy(&Opnd::mem(&frame, fr.param_offs[k] as i32, n), o, n);
-        }
         self.ins(format!("jsr {}", fr.label));
         if fr.ret_size == 0 {
             return Ok(None);
         }
         let t = self.temp(fr.ret_size);
-        self.copy(&t, &Opnd::mem(&frame, fr.ret_off as i32, fr.ret_size), fr.ret_size);
+        if fr.ret_regs() > 0 {
+            let regs = ["sta", "stx", "sty"];
+            for k in 0..fr.ret_size {
+                self.ins(format!("{} {}", regs[k as usize], t.addr(k)));
+            }
+        } else if fr.asm {
+            self.copy(&t, &Opnd::mem(&format!("{}__res", fr.label), 0, fr.ret_size), fr.ret_size);
+        } else {
+            self.copy(&t, &Opnd::mem(&frame, fr.ret_off as i32, fr.ret_size), fr.ret_size);
+        }
         Ok(Some(t))
     }
 
@@ -2327,17 +3241,24 @@ impl<'g, 'a> F<'g, 'a> {
                 Ok(Some(dst))
             }
             Builtin::Print | Builtin::Println => {
+                // constant text is collected and stored in the code
+                let mut text: Vec<u8> = vec![];
                 for (k, a) in args.iter().enumerate() {
                     if k > 0 && b == Builtin::Println {
-                        self.ins("lda #$20");
-                        self.ins("jsr $ffd2");
+                        text.push(0x20);
                     }
+                    if let Some(ConstVal::Str(s)) = self.info(a).val {
+                        text.extend(to_petscii(&s, self.g.charset));
+                        continue;
+                    }
+                    self.print_text(&text);
+                    text.clear();
                     self.print_value(a)?;
                 }
                 if b == Builtin::Println {
-                    self.ins("lda #$0d");
-                    self.ins("jsr $ffd2");
+                    text.push(0x0d);
                 }
+                self.print_text(&text);
                 Ok(None)
             }
             Builtin::Panic => {
@@ -2405,6 +3326,22 @@ impl<'g, 'a> F<'g, 'a> {
         }
     }
 
+    fn print_text(&mut self, text: &[u8]) {
+        if text.len() == 1 {
+            self.ins(format!("lda #${:02x}", text[0]));
+            self.ins("jsr $ffd2");
+            return;
+        }
+        for chunk in text.chunks(250) {
+            self.ins("jsr rt_print_inline");
+            let mut bytes = vec![format!("{}", chunk.len())];
+            bytes.extend(chunk.iter().map(|c| format!("${:02x}", c)));
+            for line in bytes.chunks(16) {
+                self.ins(format!(".byte {}", line.join(", ")));
+            }
+        }
+    }
+
     fn print_value(&mut self, a: &Expr) -> Result<()> {
         let t = self.ty(a);
         let o = self.val(a)?;
@@ -2422,6 +3359,13 @@ impl<'g, 'a> F<'g, 'a> {
                 return err(a.pos, format!("cannot print {}", self.g.p.types.name(t)));
             }
             let signed = self.signed(t);
+            if n <= 2 {
+                let w = self.widen(&o, signed, 2);
+                self.ins(format!("ldx {}", w.b(1)));
+                self.ins(format!("lda {}", w.b(0)));
+                self.ins(if signed { "jsr rt_print_i16" } else { "jsr rt_print_u16" });
+                return Ok(());
+            }
             let w = self.widen(&o, signed, 4);
             self.copy(&Opnd::mem("rt_a", 0, 4), &w, 4);
             self.ins(if signed { "jsr rt_print_i32" } else { "jsr rt_print_u32" });
@@ -2445,6 +3389,7 @@ impl<'g, 'a> F<'g, 'a> {
             Stmt::Empty => Ok(()),
             Stmt::Unsupported { what, pos } => err(*pos, format!("{} not supported", what)),
             Stmt::Block(b) => self.stmts(&b.stmts),
+            Stmt::Go { call, pos } => self.go_stmt(call, *pos),
             Stmt::Expr(e) => self.discard(e),
             Stmt::Decl(Decl::Var(specs)) => {
                 for sp in specs {
@@ -2507,6 +3452,7 @@ impl<'g, 'a> F<'g, 'a> {
             }
             Stmt::For { init, cond, post, body, .. } => {
                 let label = self.pending_label.take();
+                self.narrow_counter(init.as_deref(), cond.as_ref(), post.as_deref(), body);
                 if let Some(i) = init {
                     self.stmt(i)?;
                 }
@@ -2552,7 +3498,7 @@ impl<'g, 'a> F<'g, 'a> {
                         self.val_into(e, r)?;
                     }
                 }
-                self.ins("rts");
+                self.ret();
                 Ok(())
             }
             Stmt::Branch { kind, label, pos } => {
@@ -2592,6 +3538,35 @@ impl<'g, 'a> F<'g, 'a> {
         }
     }
 
+    /// go f(args): the function runs as a task of its own (rt_go in the
+    /// runtime), switched by the timer interrupt.
+    fn go_stmt(&mut self, call: &Expr, pos: Pos) -> Result<()> {
+        let call = strip_paren(call);
+        let ExprKind::Call { fun, args, .. } = &call.kind else { return err(pos, "go needs a function call") };
+        match self.body.calls.get(&call.id).cloned() {
+            Some(CallKind::Static(i)) => {
+                self.static_call(call, i, None, args, true)?;
+            }
+            Some(CallKind::Method(i, mode)) => {
+                let recv = self.receiver(call, fun, i, mode)?;
+                self.static_call(call, i, Some(recv), args, true)?;
+            }
+            Some(CallKind::Dynamic) => {
+                let ft = self.ty(fun);
+                let Type::Func(sig) = self.g.p.types.under_type(ft).clone() else { unreachable!() };
+                if !sig.params.is_empty() || !sig.results.is_empty() {
+                    return err(pos, "go with a function value needs a func() without parameters and results");
+                }
+                let fv = self.val(fun)?;
+                self.copy(&Opnd::mem("rt_jvec", 0, 2), &fv, 2);
+                self.g.uses_go = true;
+                self.ins("jsr rt_go");
+            }
+            _ => return err(pos, "go needs a call of a function or method"),
+        }
+        Ok(())
+    }
+
     /// The value in memory that later evaluations do not change.
     fn val_stable(&mut self, e: &Expr) -> Result<Opnd> {
         let o = self.val(e)?;
@@ -2604,8 +3579,7 @@ impl<'g, 'a> F<'g, 'a> {
     }
 
     fn incdec(&mut self, x: &Expr, inc: bool) -> Result<()> {
-        let t = self.ty(x);
-        let n = self.size(t);
+        let n = self.lsize(x);
         let a = self.addr(x)?;
         if a.is_static() && a.idx.is_none() && n <= 2 {
             let m = a.as_mem(n);
@@ -2645,7 +3619,7 @@ impl<'g, 'a> F<'g, 'a> {
             let bop = &op[..op.len() - 1];
             let x = &lhs[0];
             let t = self.ty(x);
-            let n = self.size(t);
+            let n = self.lsize(x);
             let signed = self.signed(t);
             let a = self.addr(x)?;
             let (dst, dynamic) = if a.is_static() && a.idx.is_none() {
@@ -2723,7 +3697,7 @@ impl<'g, 'a> F<'g, 'a> {
             if is_blank_expr(l) {
                 return self.discard(&rhs[0]);
             }
-            let n = self.size(self.ty(l));
+            let n = self.lsize(l);
             let a = self.addr(l)?;
             if a.is_static() && a.idx.is_none() {
                 let dst = a.as_mem(n);
@@ -2938,20 +3912,6 @@ fn is_blank_expr(e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::Ident(n) if n == "_")
 }
 
-fn has_call(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Call { .. } => true,
-        ExprKind::Paren(x) | ExprKind::Star(x) | ExprKind::Unary(_, x) | ExprKind::Selector(x, _) => has_call(x),
-        ExprKind::Binary(_, x, y) => has_call(x) || has_call(y),
-        ExprKind::Index(x, i) => has_call(x) || i.iter().any(has_call),
-        ExprKind::Slice { x, lo, hi, max } => {
-            has_call(x) || [lo, hi, max].into_iter().flatten().any(|b| has_call(b))
-        }
-        ExprKind::Composite { elts, .. } => elts.iter().any(|el| has_call(&el.value)),
-        _ => false,
-    }
-}
-
 /// Whether e may read dst (conservative: calls, derefs and the same variable).
 fn refers_to(e: &Expr, dst: &Opnd, f: &F) -> bool {
     match &e.kind {
@@ -2972,42 +3932,166 @@ fn refers_to(e: &Expr, dst: &Opnd, f: &F) -> bool {
     }
 }
 
-/// Removes jumps to the next line and reloads of values that are in A.
-pub fn peephole(code: &str) -> String {
-    let lines: Vec<&str> = code.split('\n').collect();
-    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
-    let sets_flags = |s: &str| {
-        ["sta ", "stx ", "sty ", "adc ", "sbc ", "and ", "ora ", "eor ", "cmp ", "jsr ", "tax", "tay", "pha", "lda ", "ldx ", "ldy "]
-            .iter()
-            .any(|p| s.starts_with(p))
-    };
-    let scratch = |s: &str| {
-        s.starts_with('#') || (["__f", "__t", "__h", "rt_", "zp_ptr"].iter().any(|p| s.contains(p)) && !s.contains(','))
-    };
-    for i in 0..lines.len() {
-        let l = lines[i].trim();
-        if let Some(t) = l.strip_prefix("jmp ") {
-            if i + 1 < lines.len() && lines[i + 1].trim() == format!("{}:", t) {
-                continue;
-            }
-        }
-        if l == "rts" {
-            if let Some(prev) = out.last() {
-                let prev = prev.trim();
-                if prev == "rts" || prev.starts_with("jmp ") {
-                    continue;
+/// Calls f for every expression that a statement assigns to (also ++, --
+/// and the variables of a range clause), in nested statements too.
+fn walk_lhs(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
+    for s in stmts {
+        match s {
+            Stmt::Assign { lhs, .. } => {
+                for e in lhs {
+                    f(strip_paren(e));
                 }
             }
-        }
-        if let Some(arg) = l.strip_prefix("lda ") {
-            if let (Some(prev), Some(next)) = (out.last(), lines.get(i + 1)) {
-                let prev = prev.trim();
-                if prev == format!("lda {}", arg) || (prev == format!("sta {}", arg) && scratch(arg) && sets_flags(next.trim())) {
-                    continue;
+            Stmt::IncDec { x, .. } => f(strip_paren(x)),
+            Stmt::Block(b) => walk_lhs(&b.stmts, f),
+            Stmt::If { init, then, els, .. } => {
+                if let Some(i) = init {
+                    walk_lhs(std::slice::from_ref(i), f);
+                }
+                walk_lhs(&then.stmts, f);
+                if let Some(e) = els {
+                    walk_lhs(std::slice::from_ref(e), f);
                 }
             }
+            Stmt::For { init, post, body, .. } => {
+                for x in [init, post].into_iter().flatten() {
+                    walk_lhs(std::slice::from_ref(x), f);
+                }
+                walk_lhs(&body.stmts, f);
+            }
+            Stmt::Range { key, value, body, .. } => {
+                for e in key.iter().chain(value) {
+                    f(strip_paren(e));
+                }
+                walk_lhs(&body.stmts, f);
+            }
+            Stmt::Switch { init, clauses, .. } => {
+                if let Some(i) = init {
+                    walk_lhs(std::slice::from_ref(i), f);
+                }
+                for c in clauses {
+                    walk_lhs(&c.body, f);
+                }
+            }
+            Stmt::Labeled { stmt, .. } => walk_lhs(std::slice::from_ref(stmt), f),
+            _ => {}
         }
-        out.push(lines[i]);
     }
-    out.join("\n")
+}
+
+/// Calls f for every expression in the statements, outermost first.
+fn walk_stmts(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
+    for s in stmts {
+        walk_stmt(s, f);
+    }
+}
+
+fn walk_stmt(s: &Stmt, f: &mut dyn FnMut(&Expr)) {
+    match s {
+        Stmt::Decl(Decl::Var(specs)) => {
+            for sp in specs {
+                for v in &sp.values {
+                    walk_expr(v, f);
+                }
+            }
+        }
+        Stmt::Decl(_) | Stmt::Branch { .. } | Stmt::Unsupported { .. } | Stmt::Empty => {}
+        Stmt::Expr(e) => walk_expr(e, f),
+        Stmt::Go { call, .. } => walk_expr(call, f),
+        Stmt::Assign { lhs, rhs, .. } => {
+            for e in lhs.iter().chain(rhs) {
+                walk_expr(e, f);
+            }
+        }
+        Stmt::IncDec { x, .. } => walk_expr(x, f),
+        Stmt::Block(b) => walk_stmts(&b.stmts, f),
+        Stmt::If { init, cond, then, els, .. } => {
+            if let Some(i) = init {
+                walk_stmt(i, f);
+            }
+            walk_expr(cond, f);
+            walk_stmts(&then.stmts, f);
+            if let Some(e) = els {
+                walk_stmt(e, f);
+            }
+        }
+        Stmt::For { init, cond, post, body, .. } => {
+            if let Some(i) = init {
+                walk_stmt(i, f);
+            }
+            if let Some(c) = cond {
+                walk_expr(c, f);
+            }
+            if let Some(p) = post {
+                walk_stmt(p, f);
+            }
+            walk_stmts(&body.stmts, f);
+        }
+        Stmt::Range { key, value, x, body, .. } => {
+            for e in key.iter().chain(value) {
+                walk_expr(e, f);
+            }
+            walk_expr(x, f);
+            walk_stmts(&body.stmts, f);
+        }
+        Stmt::Switch { init, tag, clauses, .. } => {
+            if let Some(i) = init {
+                walk_stmt(i, f);
+            }
+            if let Some(t) = tag {
+                walk_expr(t, f);
+            }
+            for c in clauses {
+                for e in &c.exprs {
+                    walk_expr(e, f);
+                }
+                walk_stmts(&c.body, f);
+            }
+        }
+        Stmt::Return { results, .. } => {
+            for e in results {
+                walk_expr(e, f);
+            }
+        }
+        Stmt::Labeled { stmt, .. } => walk_stmt(stmt, f),
+    }
+}
+
+fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+    f(e);
+    match &e.kind {
+        ExprKind::Composite { elts, .. } => {
+            for el in elts {
+                if let Some(k) = &el.key {
+                    walk_expr(k, f);
+                }
+                walk_expr(&el.value, f);
+            }
+        }
+        ExprKind::Paren(x) | ExprKind::Selector(x, _) | ExprKind::Star(x) | ExprKind::Unary(_, x) => walk_expr(x, f),
+        ExprKind::TypeAssert(x, _) => walk_expr(x, f),
+        ExprKind::Index(x, idx) => {
+            walk_expr(x, f);
+            for i in idx {
+                walk_expr(i, f);
+            }
+        }
+        ExprKind::Slice { x, lo, hi, max } => {
+            walk_expr(x, f);
+            for b in [lo, hi, max].into_iter().flatten() {
+                walk_expr(b, f);
+            }
+        }
+        ExprKind::Call { fun, args, .. } => {
+            walk_expr(fun, f);
+            for a in args {
+                walk_expr(a, f);
+            }
+        }
+        ExprKind::Binary(_, x, y) => {
+            walk_expr(x, f);
+            walk_expr(y, f);
+        }
+        _ => {}
+    }
 }

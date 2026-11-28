@@ -1,0 +1,116 @@
+; c64_go c64/sound: the voices of the SID. The package variables control
+; (the control registers, which cannot be read back) and modeVol (the copy
+; of $D418) are used from here.
+
+;;;
+; A = voice: X = the offset of its registers (0, 7, 14), Y = voice % 3.
+sound__voice:
+@mod:   cmp #3
+        bcc @ok
+        sbc #3
+        bcs @mod
+@ok:    tay
+        ldx @offset,y
+        rts
+@offset:
+        .byte 0, 7, 14
+
+;;;
+; (voice byte, w uint16): A = voice, X = low, Y = high byte
+sound__PulseWidth:
+        stx rt_t
+        sty rt_t+1
+        jsr sound__voice
+        inx
+        inx
+        bne sound__word         ; (always)
+; (voice byte, f uint16): A = voice, X = low, Y = high byte
+sound__Freq:
+        stx rt_t
+        sty rt_t+1
+        jsr sound__voice
+sound__word:
+        lda rt_t
+        sta $d400,x
+        lda rt_t+1
+        sta $d401,x
+        rts
+
+;;;
+; (voice byte, freq uint16, wave byte): voice, low, high, wave: a
+; frequency, then the waveform with the gate on
+sound__Tone:
+        lda sound__Tone__args
+        jsr sound__voice
+        lda sound__Tone__args+1
+        sta $d400,x
+        lda sound__Tone__args+2
+        sta $d401,x
+        lda sound__Tone__args+3
+        jmp sound__gate
+; (voice, wave byte): A = voice, X = wave: the waveform with the gate on
+sound__Play:
+        stx rt_t
+        jsr sound__voice
+        lda rt_t
+sound__gate:
+        ora #1
+sound__ctl:
+        sta sound__control,y
+        sta $d404,x
+        rts
+
+;;;
+; (voice byte): gate off
+sound__NoteOff:
+        jsr sound__voice
+        lda sound__control,y
+        and #$fe
+        jmp sound__ctl
+
+;;;
+; (voice, attack, decay, sustain, release byte)
+sound__ADSR:
+        lda sound__ADSR__args
+        jsr sound__voice
+        ldy #0
+@pair:  lda sound__ADSR__args+1,y
+        asl a
+        asl a
+        asl a
+        asl a
+        sta rt_t
+        lda sound__ADSR__args+2,y
+        and #15
+        ora rt_t
+        sta $d405,x
+        inx
+        iny
+        iny
+        cpy #4
+        bne @pair
+        rts
+
+;;;
+; silence
+sound__Reset:
+        lda #0
+        ldx #2
+@copy:  sta sound__control,x
+        dex
+        bpl @copy
+        ldx #14
+@voice: sta $d404,x
+        sta $d405,x
+        sta $d406,x
+        pha
+        txa
+        sec
+        sbc #7
+        tax
+        pla
+        bcs @voice
+        sta sound__modeVol
+        sta $d418
+        sta $d417
+        rts

@@ -40,14 +40,4 @@ const (
 )
 
 // Print writes a string with Chrout.
-func Print(s string) {
-	for i := 0; i < len(s); i++ {
-		Chrout(s[i])
-	}
-}
-
-// Jiffies returns the low 16 bits of the jiffy clock (1/60 s).
-func Jiffies() uint16 {
-	lo, mid, _ := Rdtim()
-	return uint16(mid)<<8 | uint16(lo)
-}
+func Print(s string) { print(s) }

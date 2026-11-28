@@ -1,0 +1,5 @@
+; c64/g3d: a program that calls View.ProjectPerspective has the code for
+; the vanishing point (see g3d.rat).
+G3D_PERSP = 1
+g3dpersp__Use:
+        rts

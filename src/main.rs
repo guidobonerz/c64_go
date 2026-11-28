@@ -11,6 +11,7 @@ mod diag;
 mod lexer;
 mod loader;
 mod opnd;
+mod opt;
 mod parser;
 mod petscii;
 mod sid;

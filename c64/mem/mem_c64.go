@@ -10,6 +10,12 @@ func Poke(addr uintptr, v byte) { *(*byte)(unsafe.Pointer(addr)) = v }
 // Peek reads a byte from memory.
 func Peek(addr uintptr) byte { return *(*byte)(unsafe.Pointer(addr)) }
 
+// PeekWord reads a little-endian 16-bit word.
+func PeekWord(addr uintptr) uint16 { return *(*uint16)(unsafe.Pointer(addr)) }
+
+// PokeWord writes a little-endian 16-bit word.
+func PokeWord(addr uintptr, v uint16) { *(*uint16)(unsafe.Pointer(addr)) = v }
+
 // Bytes returns the memory at addr as a slice.
 func Bytes(addr uintptr, n uint16) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(addr)), n)

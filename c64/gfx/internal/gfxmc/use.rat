@@ -1,0 +1,9 @@
+; c64/gfx: a program that calls gfx.MulticolorChars has the multicolour
+; routines and the character set (see gfx.rat).
+GFX_USE_MC = 1
+gfxmc__Use:
+        rts
+; With the hires routines too, a program has the vectors to the routines
+; of both modes: naming these brings them in (see gft_vecs in gfx.rat).
+.ifdef gfxhb_both { }
+.ifdef gfxhc_both { }

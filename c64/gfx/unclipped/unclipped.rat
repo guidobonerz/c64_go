@@ -1,0 +1,7 @@
+; c64/gfx/unclipped: a program that calls unclipped.Use has the drawing
+; routines of c64/gfx without the checks against the screen (see
+; c64/gfx/gfx_hires.rat). This file comes before those of c64/gfx, which
+; imports the package.
+GFX_UNCLIPPED = 1
+unclipped__Use:
+        rts

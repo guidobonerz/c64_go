@@ -2479,6 +2479,10 @@ impl<'a> Checker<'a> {
         match s {
             Stmt::Empty => Ok(()),
             Stmt::Unsupported { what, pos } => err(*pos, format!("{} not supported", what)),
+            Stmt::Go { call, .. } => {
+                self.expr(call, None)?;
+                Ok(())
+            }
             Stmt::Block(b) => self.block(b),
             Stmt::Expr(e) => {
                 let op = self.expr(e, None)?;

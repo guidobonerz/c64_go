@@ -11,6 +11,18 @@ kernal__Readst = $ffb7
 kernal__Rdtim  = $ffde
 kernal__Settim = $ffdb
 
+;;;
+; the low 16 bits of the clock at $a0-$a2, read with interrupts off (RDTIM
+; would switch them on)
+kernal__Jiffies:
+        php
+        sei
+        lda $a2
+        ldx $a1
+        plp
+        rts
+
+;;;
 kernal__Stop:
         jsr $ffe1
         beq @stop
@@ -19,6 +31,7 @@ kernal__Stop:
 @stop:  lda #1
         rts
 
+;;;
 ; A = row, X = col
 kernal__Plot:
         pha
@@ -29,6 +42,7 @@ kernal__Plot:
         clc
         jmp $fff0
 
+;;;
 ; returns A = row, X = col
 kernal__Cursor:
         sec
@@ -40,18 +54,21 @@ kernal__Cursor:
         pla
         rts
 
+;;;
 kernal__Setnam:
         lda kernal__Setnam__args+2
         ldx kernal__Setnam__args
         ldy kernal__Setnam__args+1
         jmp $ffbd
 
+;;;
 kernal__Open:
         jsr $ffc0
         bcs @err
         lda #0
 @err:   rts
 
+;;;
 kernal__Chkin:
         tax
         jsr $ffc6
@@ -59,6 +76,7 @@ kernal__Chkin:
         lda #0
 @err:   rts
 
+;;;
 kernal__Chkout:
         tax
         jsr $ffc9
@@ -66,6 +84,7 @@ kernal__Chkout:
         lda #0
 @err:   rts
 
+;;;
 ; A = verify, X/Y = address; returns A = error, X/Y = end address
 kernal__Load:
         jsr $ffd5
@@ -73,6 +92,7 @@ kernal__Load:
         lda #0
 @err:   rts
 
+;;;
 kernal__Save:
         lda kernal__Save__args
         sta zp_ptr1

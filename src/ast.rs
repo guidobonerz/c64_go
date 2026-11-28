@@ -154,6 +154,7 @@ pub enum Stmt {
     Return { results: Vec<Expr>, pos: Pos },
     Branch { kind: &'static str, label: Option<Ident>, pos: Pos }, // break continue goto fallthrough
     Labeled { label: Ident, stmt: Box<Stmt> },
+    Go { call: Expr, pos: Pos },
     Unsupported { what: &'static str, pos: Pos },
     Empty,
 }
@@ -173,6 +174,7 @@ impl Stmt {
             | Stmt::Switch { pos, .. }
             | Stmt::Return { pos, .. }
             | Stmt::Branch { pos, .. }
+            | Stmt::Go { pos, .. }
             | Stmt::Unsupported { pos, .. } => *pos,
             Stmt::Block(b) => b.pos,
             Stmt::Labeled { label, .. } => label.pos,

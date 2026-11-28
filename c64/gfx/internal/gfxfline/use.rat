@@ -1,0 +1,5 @@
+; c64/gfx: a program that calls gfx.FLine has the code for lines in runs
+; (see gfx_hires.rat).
+GFX_FLINE = 1
+gfxfline__Use:
+        rts

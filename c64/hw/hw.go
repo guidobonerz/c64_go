@@ -146,21 +146,6 @@ const (
 	IOOnly = 0x35
 )
 
-// WaitRaster busy-waits until the raster beam reaches line (0-255).
-func WaitRaster(line byte) {
-	for VIC.Raster != line {
-	}
-}
-
-// WaitFrame waits for the bottom of the visible screen (raster line 251),
-// so that changes made afterwards do not tear.
-func WaitFrame() {
-	for VIC.Raster == 251 {
-	}
-	for VIC.Raster != 251 {
-	}
-}
-
 // SetVICBank selects the 16K bank of the VIC-II (0: $0000, 1: $4000,
 // 2: $8000, 3: $C000).
 func SetVICBank(bank byte) {

@@ -1,0 +1,210 @@
+; c64_go c64/ui: boxes on the text screen.
+
+;;;
+; The four functions of the package: (col, row, w, h byte, border Border,
+; color byte) and for the titled ones also (title string):
+;   +0 col, +1 row, +2 w, +3 h, +4 border, +5 colour, +6 title pointer,
+;   +8 title length
+; The work is done in the argument block of TitledFrame, with the style in
+; +4: bit 0 = round corners, bit 1 = clear the inside.
+; Draws nothing unless 2 <= w, 2 <= h and the box is on the 40 x 25 screen.
+ui__Frame:
+        ldx #5
+@copy:  lda ui__Frame__args,x
+        sta ui__TitledFrame__args,x
+        dex
+        bpl @copy
+        lda #0
+        beq ui__plain
+ui__Panel:
+        ldx #5
+@copy:  lda ui__Panel__args,x
+        sta ui__TitledFrame__args,x
+        dex
+        bpl @copy
+        lda #2
+ui__plain:
+        ldx #0                  ; no title
+        stx ui__TitledFrame__args+8
+        stx ui__TitledFrame__args+9
+        beq ui__box
+ui__TitledPanel:
+        ldx #9
+@copy:  lda ui__TitledPanel__args,x
+        sta ui__TitledFrame__args,x
+        dex
+        bpl @copy
+        lda #2
+        bne ui__box
+ui__TitledFrame:
+        lda #0
+ui__box:
+        ora ui__TitledFrame__args+4
+        sta ui__TitledFrame__args+4
+        lda ui__TitledFrame__args+2
+        cmp #2
+        bcc @no
+        clc
+        adc ui__TitledFrame__args
+        bcs @no
+        cmp #41
+        bcs @no
+        lda ui__TitledFrame__args+3
+        cmp #2
+        bcc @no
+        adc ui__TitledFrame__args+1     ; (the carry is set: one more)
+        bcs @no
+        cmp #27
+        bcc @draw
+@no:    rts
+@draw:  lda ui__screen          ; the variable screen: a pointer to the
+        sta zp_ptr0             ; address of the screen
+        lda ui__screen+1
+        sta zp_ptr0+1
+        lda ui__TitledFrame__args       ; col + row * 40 ...
+        sta zp_ptr1
+        lda #0
+        sta zp_ptr1+1
+        ldx ui__TitledFrame__args+1
+        beq @base
+@mul:   clc
+        lda zp_ptr1
+        adc #40
+        sta zp_ptr1
+        bcc @nx
+        inc zp_ptr1+1
+@nx:    dex
+        bne @mul
+@base:  clc                     ; ... in the colour RAM: zp_ptr2
+        lda zp_ptr1+1
+        adc #$d8
+        sta zp_ptr2+1
+        lda zp_ptr1
+        sta zp_ptr2
+        ldy #0                  ; ... and in the screen: zp_ptr1
+        clc
+        adc (zp_ptr0),y
+        sta zp_ptr1
+        iny
+        lda zp_ptr1+1
+        adc (zp_ptr0),y
+        sta zp_ptr1+1
+        ldx #0
+        lda ui__TitledFrame__args+4
+        lsr a
+        bcc @top
+        ldx #6
+@top:   stx ui__TitledFrame__args       ; the corners: square or round
+        jsr @row
+
+        ; the title, from the third column, at most w - 4 characters
+        lda ui__TitledFrame__args+9
+        beq @len
+        lda #255
+        sta ui__TitledFrame__args+8
+@len:   lda ui__TitledFrame__args+8
+        beq @sides
+        sec
+        lda ui__TitledFrame__args+2
+        sbc #4
+        bcc @sides
+        beq @sides
+        cmp ui__TitledFrame__args+8
+        bcs @text
+        sta ui__TitledFrame__args+8
+@text:  lda ui__TitledFrame__args+6
+        sta zp_ptr0
+        lda ui__TitledFrame__args+7
+        sta zp_ptr0+1
+        ldy #0
+@char:  lda (zp_ptr0),y
+        jsr ui__code
+        iny
+        iny
+        sta (zp_ptr1),y
+        dey
+        cpy ui__TitledFrame__args+8
+        bne @char
+
+@sides: ldx #12
+        lda ui__TitledFrame__args+4
+        and #2
+        beq @next
+        ldx #15
+@next:  clc                     ; one line down
+        lda zp_ptr1
+        adc #40
+        sta zp_ptr1
+        bcc @col
+        inc zp_ptr1+1
+        clc
+@col:   lda zp_ptr2
+        adc #40
+        sta zp_ptr2
+        bcc @line
+        inc zp_ptr2+1
+@line:  dec ui__TitledFrame__args+3     ; the lines left, with this one
+        lda ui__TitledFrame__args+3
+        cmp #1
+        beq @last
+        jsr @row
+        bne @next               ; (always: the colour RAM page is not 0)
+@last:  clc
+        lda ui__TitledFrame__args
+        adc #3
+        tax
+        ; one line: the characters @chars+x (left, middle, right)
+@row:   ldy ui__TitledFrame__args+2
+        dey
+        lda @chars+2,x
+        jsr @put
+@mid:   dey
+        beq @left
+        lda @chars+1,x
+        beq @mid                ; 0: leave the inside as it is
+        jsr @put
+        bne @mid                ; (always)
+@left:  lda @chars,x
+@put:   sta (zp_ptr1),y
+        lda ui__TitledFrame__args+5
+        sta (zp_ptr2),y
+        lda zp_ptr2+1           ; never 0: for the branches after the call
+        rts
+@chars: .byte $70, $40, $6e     ; square: top
+        .byte $6d, $40, $7d     ;         bottom
+        .byte $55, $40, $49     ; round:  top
+        .byte $4a, $40, $4b     ;         bottom
+        .byte $5d, $00, $5d     ; sides
+        .byte $5d, $20, $5d     ; sides, inside cleared
+
+;;;
+; PETSCII in A to a screen code. Leaves X and Y alone.
+ui__code:
+        cmp #$ff
+        bne @range
+        lda #$5e
+        rts
+@range: cmp #$20
+        bcs @r20
+        ora #$80                ; $00-$1f: + $80
+        rts
+@r20:   cmp #$40
+        bcc @done               ; $20-$3f
+        cmp #$60
+        bcs @r60
+        and #$bf                ; $40-$5f: - $40
+        rts
+@r60:   cmp #$80
+        bcs @r80
+        and #$df                ; $60-$7f: - $20
+        rts
+@r80:   cmp #$a0
+        bcs @ra0
+        ora #$40                ; $80-$9f: + $40
+        rts
+@ra0:   cmp #$c0
+        bcs @rc0
+        sbc #$3f                ; $a0-$bf: - $40 (the carry is clear)
+        rts
+@rc0:   and #$7f                ; $c0-$fe: - $80
+@done:  rts

@@ -63,3 +63,8 @@ func Rdtim() (lo, mid, hi byte)
 
 // Settim sets the jiffy clock ($FFDB).
 func Settim(lo, mid, hi byte)
+
+// Jiffies returns the low 16 bits of the jiffy clock (1/60 s). Unlike
+// Rdtim and Settim it leaves the interrupt flag as it is (the KERNAL
+// routines enable interrupts).
+func Jiffies() uint16

@@ -1,0 +1,1201 @@
+; c64/g3d: bodies of edges and faces on the screens of c64/gfx: the
+; rotation matrix, the corners on the screen, which faces are seen, the
+; edges. Ported from c64_rust (lib/c64/src/rat/g3d.rat).
+;
+; Numbers are signed bytes. In the matrix (9 bytes, row by row) and in the
+; sine table 127 is 1.0; the coordinates of a corner are -127 to 127, and a
+; corner must not be further than 120 from the origin. A product of two of
+; them has 16 bits; (sum + 64) / 128 brings a sum of products back to a
+; byte, rounded.
+;
+; rt_a: the factors of a product, rt_b: the sum of products (2 bytes; the
+; faces have a product of 3 bytes there; rt_b has up to 6 bytes here,
+; $06-$0b). A multiplication uses X and Y. g3d__wt and g3d__wr (8 bytes
+; each) and g3d__p3 are work registers in the zero page (g3d.go).
+
+;;;
+; The multiplication is two lookups in a table of squares:
+;   a * b = sq(a + b) - sq(|a - b|),  sq(n) = n * n / 4 (rounded down)
+; The table has sq(0) to sq(510), as two bytes each: the low bytes at
+; g3d_sqlo, the high bytes at g3d_sqhi. Below each of the two there is
+; sq(1) to sq(256) once more, going down: so the table can be read at sums
+; from -256 on, and sq(|n|) is one access for a signed n.
+; With the work area of the corners and the table of the perspective this
+; is 2.5 KB of RAM at $9600-$9FFF (g3d__tables), filled when the first
+; routine here runs (g3d_tables; the perspective's table when it is first
+; used).
+g3d_sqlo = g3d__tables + $100
+g3d_sqhi = g3d__tables + $400
+; The corners: a column of them (three times), the sums of the products
+; for up to three rows (64 corners each: low bytes, high bytes), and the
+; matrix.
+g3d_vb = g3d__tables + $600
+g3d_acl = g3d__tables + $6c0
+g3d_ach = g3d__tables + $780
+g3d_mx = g3d__tables + $840
+; The perspective: for a depth z of -128 to 127 (at z + 128) the size of
+; what is there, 128 for 1.0: 32768 / (256 - z).
+g3d_ptab = g3d__tables + $900
+
+;;;
+; rt_a * rt_a+1 (two unsigned bytes): A (high byte) and rt_a+1 (low byte).
+g3d_umul:
+        sec
+        lda rt_a
+        sbc rt_a+1
+        bcs @diff
+        eor #$ff
+        adc #1
+@diff:  tay                     ; |a - b|
+        clc
+        lda rt_a
+        adc rt_a+1
+        tax                     ; a + b, with the carry
+        bcs @big
+        sec
+        lda g3d_sqlo,x
+        sbc g3d_sqlo,y
+        sta rt_a+1
+        lda g3d_sqhi,x
+        sbc g3d_sqhi,y
+        rts
+@big:   lda g3d_sqlo+256,x
+        sbc g3d_sqlo,y
+        sta rt_a+1
+        lda g3d_sqhi+256,x
+        sbc g3d_sqhi,y
+        rts
+
+;;;
+; Fills the table of squares, once. Leaves A, X and Y alone.
+;
+; sq(n + 1) = sq(n) + (n + 1) / 2. rt_b: sq (2 bytes), +2: the high bit
+; of n (the low byte is in X).
+g3d_tables:
+        bit g3d_ready
+        bmi @done
+        pha
+        txa
+        pha
+        tya
+        pha
+        lda #0
+        sta rt_b
+        sta rt_b+1
+        sta rt_b+2
+        tax
+@fill:  lda rt_b+2
+        bne @upper
+        lda rt_b
+        sta g3d_sqlo,x
+        lda rt_b+1
+        sta g3d_sqhi,x
+        jmp @next
+@upper: lda rt_b
+        sta g3d_sqlo+256,x
+        lda rt_b+1
+        sta g3d_sqhi+256,x
+@next:  inx
+        bne @half
+        inc rt_b+2
+@half:  lda rt_b+2
+        lsr
+        txa
+        ror                     ; (n + 1) / 2
+        clc
+        adc rt_b
+        sta rt_b
+        bcc @same
+        inc rt_b+1
+@same:  lda rt_b+2
+        cmp #2
+        bne @fill
+        ldx #0                  ; sq(1) to sq(256) below the tables
+        ldy #$ff
+@below: lda g3d_sqlo+1,x
+        sta g3d_sqlo-256,y
+        lda g3d_sqhi+1,x
+        sta g3d_sqhi-256,y
+        inx
+        dey
+        cpy #$ff
+        bne @below
+        dec g3d_ready
+        lda #0
+        sta rt_b
+        sta rt_b+1
+        pla
+        tay
+        pla
+        tax
+        pla
+@done:  rts
+g3d_ready:
+        .byte 0
+
+;;;
+; Adds A * X (two signed bytes, -127 to 127) to the sum in rt_b. The table
+; of squares serves signed numbers as they are:
+;   a * b = sq(|a + b|) - sq(|a - b|)
+; A sum or difference of two signed bytes has nine bits: its sign is bit 7
+; of the low byte, turned around if the addition overflowed.
+g3d_term:
+        sta rt_a
+        stx rt_a+1
+        tay
+        beq @none               ; times 0: nothing to add (the matrix
+        txa                     ; has many zeros before it is turned)
+        beq @none
+        clc
+        adc rt_a                ; a + b
+        bvs @sover
+        bpl @sidx
+        bmi @sneg
+@sover: bmi @sidx
+@sneg:  eor #$ff                ; negative: 0 - A
+        tax
+        inx
+        bne @diff               ; (never 0)
+@sidx:  tax
+@diff:  sec
+        lda rt_a
+        sbc rt_a+1              ; a - b
+        bvs @dover
+        bpl @didx
+        bmi @dneg
+@dover: bmi @didx
+@dneg:  eor #$ff
+        tay
+        iny
+        bne @sum
+@didx:  tay
+@sum:   clc
+        lda rt_b
+        adc g3d_sqlo,x
+        sta rt_b
+        lda rt_b+1
+        adc g3d_sqhi,x
+        sta rt_b+1
+        sec
+        lda rt_b
+        sbc g3d_sqlo,y
+        sta rt_b
+        lda rt_b+1
+        sbc g3d_sqhi,y
+        sta rt_b+1
+@none:  rts
+
+;;;
+; A = (the sum in rt_b + 64) / 128; the sum is 0 again.
+g3d_round:
+        clc
+        lda rt_b
+        adc #$40
+        tax
+        lda rt_b+1
+        adc #0
+        sta rt_b+1
+        txa
+        asl                     ; its bit 7 is bit 0 of the result
+        lda rt_b+1
+        rol
+        ldx #0
+        stx rt_b
+        stx rt_b+1
+        rts
+
+;;;
+; Sin(angle byte) int8: 127 * the sine of the angle, where 256 is the full
+; circle. The table g3d_quarter has the first quarter, 0 to 64.
+; Cos(angle byte) int8: the cosine.
+g3d__Cos:
+g3d_cos:
+        clc
+        adc #$40
+g3d__Sin:
+g3d_sin:
+        tay
+        and #$7f                ; the place in the half wave
+        cmp #$41
+        bcc @up
+        eor #$7f                ; the second quarter: 128 - place
+        adc #0                  ; (the carry is set)
+@up:    tax
+        lda g3d_quarter,x
+        cpy #$80
+        bcc @done
+        eor #$ff                ; the second half: negative
+        adc #0                  ; (the carry is set)
+@done:  rts
+; 127 * the sine of the angles 0 to 64 (a quarter turn).
+g3d_quarter:
+        .byte 0, 3, 6, 9, 12, 16, 19, 22, 25, 28, 31, 34, 37, 40, 43, 46
+        .byte 49, 51, 54, 57, 60, 63, 65, 68, 71, 73, 76, 78, 81, 83, 85, 88
+        .byte 90, 92, 94, 96, 98, 100, 102, 104, 106, 107, 109, 111, 112, 113, 115, 116
+        .byte 117, 118, 120, 121, 122, 122, 123, 124, 125, 125, 126, 126, 126, 127, 127, 127
+        .byte 127
+
+;;;
+; (m *Matrix) TurnX(angle byte), TurnY, TurnZ: turns what the matrix does
+; further, by the angle about the axis x (0), y (1) or z (2): two rows i
+; and j are replaced, for every column,
+;   m[i] = cos * m[i] - sin * m[j]
+;   m[j] = sin * m[i] + cos * m[j]
+;
+; g3d__wt: the offsets of the two rows (2 bytes), +2: sin, +3: cos, +4: -sin,
+; +5: columns left, +6/+7: the two numbers of a column.
+g3d__Matrix__TurnZ:
+        sty rt_a
+        ldy #2
+        bne g3d_turn
+g3d__Matrix__TurnY:
+        sty rt_a
+        ldy #1
+        bne g3d_turn
+g3d__Matrix__TurnX:
+        sty rt_a
+        ldy #0
+g3d_turn:
+        jsr g3d_tables
+        sta zp_ptr0
+        stx zp_ptr0+1
+        lda rt_a
+; The same for the matrix at zp_ptr0, the axis in Y and the angle in A.
+g3d_turn1:
+        pha
+        lda @rowi,y
+        sta g3d__wt
+        lda @rowj,y
+        sta g3d__wt+1
+        pla
+        pha
+        jsr g3d_sin
+        sta g3d__wt+2
+        eor #$ff
+        clc
+        adc #1
+        sta g3d__wt+4
+        pla
+        jsr g3d_cos
+        sta g3d__wt+3
+        lda #0
+        sta rt_b
+        sta rt_b+1
+        lda #3
+        sta g3d__wt+5
+@col:   ldy g3d__wt
+        lda (zp_ptr0),y
+        sta g3d__wt+6
+        ldy g3d__wt+1
+        lda (zp_ptr0),y
+        sta g3d__wt+7
+        lda g3d__wt+6
+        ldx g3d__wt+3
+        jsr g3d_term
+        lda g3d__wt+7
+        ldx g3d__wt+4
+        jsr g3d_term
+        jsr g3d_round
+        ldy g3d__wt
+        sta (zp_ptr0),y
+        lda g3d__wt+6
+        ldx g3d__wt+2
+        jsr g3d_term
+        lda g3d__wt+7
+        ldx g3d__wt+3
+        jsr g3d_term
+        jsr g3d_round
+        ldy g3d__wt+1
+        sta (zp_ptr0),y
+        inc g3d__wt
+        inc g3d__wt+1
+        dec g3d__wt+5
+        bne @col
+        rts
+@rowi:  .byte 3, 6, 0
+@rowj:  .byte 6, 0, 3
+
+;;;
+; (m *Matrix) SetRotation(ax, ay, az byte): the matrix of the turn by ax
+; about the x axis, then ay about y, then az about z.
+g3d__Matrix__SetRotation:
+        lda g3d__Matrix__SetRotation__args
+        ldx g3d__Matrix__SetRotation__args+1
+        jsr g3d_tables
+        sta zp_ptr0
+        stx zp_ptr0+1
+        ldy #8
+@one:   lda @unit,y
+        sta (zp_ptr0),y
+        dey
+        bpl @one
+        iny
+@axis:  lda g3d__Matrix__SetRotation__args+2,y
+        beq @none               ; no turn
+        sty g3d__wr+7
+        jsr g3d_turn1
+        ldy g3d__wr+7
+@none:  iny
+        cpy #3
+        bne @axis
+        rts
+@unit:  .byte 127, 0, 0, 0, 127, 0, 0, 0, 127
+
+;;;
+; A = the row of the matrix (zp_ptr0) at offset Y times the corner in g3d__wt
+; (3 bytes); Y is at the next row then. g3d__wt+6: the index in the corner,
+; g3d__wt+7: Y.
+g3d_row:
+        lda #0
+        sta rt_b
+        sta rt_b+1
+        sta g3d__wt+6
+@part:  ldx g3d__wt+6
+        lda g3d__wt,x
+        tax
+        lda (zp_ptr0),y
+        sty g3d__wt+7              ; (the multiplication uses Y)
+        jsr g3d_term
+        ldy g3d__wt+7
+        iny
+        inc g3d__wt+6
+        lda g3d__wt+6
+        cmp #3
+        bne @part
+        jmp g3d_round
+
+;;;
+; (m *Matrix) Apply(v [3]int8) [3]int8: the corner v (x, y, z) turned by
+; the matrix. g3d__wt+4: the row, g3d__wr: the result.
+g3d__Matrix__Apply:
+        lda g3d__Matrix__Apply__args
+        ldx g3d__Matrix__Apply__args+1
+        jsr g3d_tables
+        sta zp_ptr0
+        stx zp_ptr0+1
+        ldy #2
+@load:  lda g3d__Matrix__Apply__args+2,y
+        sta g3d__wt,y
+        dey
+        bpl @load
+        iny
+        sty g3d__wt+4
+@rows:  lda g3d__wt+4
+        asl
+        adc g3d__wt+4           ; (the carry is clear)
+        tay
+        jsr g3d_row
+        ldy g3d__wt+4
+        sta g3d__wr,y
+        iny
+        sty g3d__wt+4
+        cpy #3
+        bne @rows
+        lda g3d__wr
+        ldx g3d__wr+1
+        ldy g3d__wr+2
+        rts
+
+;;;
+; The corners through the matrix: for every corner (the arguments of
+; g3d_project in g3d__pa: +2 the corners, +4 their number, at most
+; 64) the sums row * corner + 64 for the first X rows of the matrix at
+; zp_ptr0 (2, or 3 with the depth), in g3d_acl/ach: row 0 from 0, row 1
+; from 64, row 2 from 128.
+;
+; The products are taken entry by entry of the matrix: for an entry m,
+; four pointers are set once (the table of squares at m and at -m, low
+; and high bytes), and then m * c for the coordinate c of every corner is
+; two accesses with c as the index:
+;   m * c = sq(|m + c|) - sq(|m - c|)
+; The pointers start 128 below, and the index is c with its sign bit
+; turned (c + 128), so that both are bytes without a sign.
+;
+; g3d__wt+6: the column, +7: the rows. rt_a: the low byte of a product, +2:
+; m, +3: where the sums of a row end.
+g3d_sums:
+        stx g3d__wt+7
+        ldy #8
+@rows:  lda (zp_ptr0),y
+        sta g3d_mx,y
+        dey
+        bpl @rows
+        ldx g3d__pa+4
+        bne @some
+        rts
+@some:  lda #$40                ; the sums start with the 64 that rounds
+        sta g3d_acl-1,x
+        sta g3d_acl+63,x
+        sta g3d_acl+127,x
+        lda #0
+        sta g3d_ach-1,x
+        sta g3d_ach+63,x
+        sta g3d_ach+127,x
+        dex
+        bne @some
+        stx g3d__wt+6
+@col:   clc                     ; this column of the corners
+        lda g3d__pa+2
+        adc g3d__wt+6
+        sta zp_ptr1
+        lda g3d__pa+3
+        adc #0
+        sta zp_ptr1+1
+        ldx #0
+        ldy #0
+@copy:  lda (zp_ptr1),y
+        eor #$80
+        sta g3d_vb,x
+        sta g3d_vb+64,x
+        sta g3d_vb+128,x
+        iny
+        iny
+        iny
+        inx
+        cpx g3d__pa+4
+        bne @copy
+        ldx g3d__wt+6
+        lda g3d_mx,x
+        ldx #0
+        jsr @pass
+        ldx g3d__wt+6
+        lda g3d_mx+3,x
+        ldx #64
+        jsr @pass
+        lda g3d__wt+7
+        cmp #3
+        bcc @next
+        ldx g3d__wt+6
+        lda g3d_mx+6,x
+        ldx #128
+        jsr @pass
+@next:  inc g3d__wt+6
+        lda g3d__wt+6
+        cmp #3
+        bne @col
+        rts
+; Adds A (an entry of the matrix) times the column to the sums from X on.
+@pass:  sta rt_a+2
+        eor #$80                ; the table at m - 128 ...
+        sta zp_ptr0
+        sta zp_ptr2
+        sec
+        lda #$80                ; ... and at -m - 128
+        sbc rt_a+2
+        sta zp_ptr1
+        sta g3d__p3
+        lda #>(g3d_sqlo-128)
+        sta zp_ptr0+1
+        sta zp_ptr1+1
+        lda #>(g3d_sqhi-128)
+        sta zp_ptr2+1
+        sta g3d__p3+1
+        clc
+        txa
+        adc g3d__pa+4
+        sta rt_a+3
+@corner:
+        ldy g3d_vb,x
+        sec
+        lda (zp_ptr0),y
+        sbc (zp_ptr1),y
+        sta rt_a
+        lda (zp_ptr2),y
+        sbc (g3d__p3),y
+        tay
+        clc
+        lda rt_a
+        adc g3d_acl,x
+        sta g3d_acl,x
+        tya
+        adc g3d_ach,x
+        sta g3d_ach,x
+        inx
+        cpx rt_a+3
+        bne @corner
+        rts
+
+;;;
+; g3d_project, with its arguments in g3d__pa (m: 2 bytes, corners: 2,
+; n: 1, points: 2, cx: 2, cy: 2) and the matrix in A/X: the n corners (x, y, z; up to 64) through the
+; matrix and onto the screen, seen from the front (z towards the viewer),
+; every corner at its place whatever its depth: a point is x and y as two
+; 16-bit numbers,
+;   x = cx + row 0 * corner,  y = cy - row 1 * corner
+g3d_project:
+        jsr g3d_tables
+        sta zp_ptr0
+        stx zp_ptr0+1
+        ldx #2
+        jsr g3d_sums
+        ldx g3d__pa+4
+        bne @some
+        rts
+@some:  lda g3d__pa+5
+        sta zp_ptr2
+        lda g3d__pa+6
+        sta zp_ptr2+1
+        ldx #0
+@point: lda g3d_acl,x       ; x = cx + sum / 128
+        asl
+        lda g3d_ach,x
+        rol
+        ldy #0
+        cmp #$80
+        bcc @xpos
+        dey
+@xpos:  sty rt_a+1
+        clc
+        adc g3d__pa+7
+        ldy #0
+        sta (zp_ptr2),y
+        lda rt_a+1
+        adc g3d__pa+8
+        iny
+        sta (zp_ptr2),y
+        lda g3d_acl+64,x    ; y = cy - sum / 128
+        asl
+        lda g3d_ach+64,x
+        rol
+        sta rt_a
+        ldy #0
+        cmp #$80
+        bcc @ypos
+        dey
+@ypos:  sty rt_a+1
+        sec
+        lda g3d__pa+9
+        sbc rt_a
+        ldy #2
+        sta (zp_ptr2),y
+        lda g3d__pa+10
+        sbc rt_a+1
+        iny
+        sta (zp_ptr2),y
+        clc
+        lda zp_ptr2
+        adc #4
+        sta zp_ptr2
+        bcc @same
+        inc zp_ptr2+1
+@same:  inx
+        cpx g3d__pa+4
+        bne @point
+        rts
+
+;;;
+.ifdef G3D_PERSP {
+; The same with a vanishing point (the arguments of g3d_project, the
+; matrix in A/X; g3d__wr+7: how deep the picture is, 0 to 127): what is
+; further away is smaller. With z the depth of a corner (row 2 * corner),
+;   size = 256 / (256 - z * depth / 128)        (from g3d_ptab)
+;   x = cx + row 0 * corner * size,  y = cy - row 1 * corner * size
+; so the viewer is 256 * 128 / depth in front of the origin, and what is at
+; the origin has its size. With depth 0 it is g3d_project.
+;
+; g3d__wt+4: the size (128 is 1.0), +5: the corner. g3d__wr+5: the offset in the
+; point, +6: the sign of a number.
+g3d_pproject:
+        jsr g3d_tables
+        jsr g3d_ptabs
+        sta zp_ptr0
+        stx zp_ptr0+1
+        ldx #3
+        jsr g3d_sums
+        lda g3d__pa+4
+        bne @some
+        rts
+@some:  lda g3d__pa+5
+        sta zp_ptr2
+        lda g3d__pa+6
+        sta zp_ptr2+1
+        lda #0
+        sta rt_b
+        sta rt_b+1
+        tax
+@point: stx g3d__wt+5
+        lda g3d_acl+128,x   ; z
+        asl
+        lda g3d_ach+128,x
+        rol
+        ldx g3d__wr+7
+        jsr g3d_term
+        jsr g3d_round       ; z * depth / 128
+        eor #$80
+        tay
+        lda g3d_ptab,y
+        sta g3d__wt+4
+        ldx g3d__wt+5
+        lda g3d_acl,x
+        asl
+        lda g3d_ach,x
+        rol
+        ldy #0
+        jsr @place
+        ldx g3d__wt+5
+        lda g3d_acl+64,x
+        asl
+        lda g3d_ach+64,x
+        rol
+        eor #$ff                ; y goes down on the screen
+        clc
+        adc #1
+        ldy #2
+        jsr @place
+        clc
+        lda zp_ptr2
+        adc #4
+        sta zp_ptr2
+        bcc @same
+        inc zp_ptr2+1
+@same:  ldx g3d__wt+5
+        inx
+        cpx g3d__pa+4
+        bne @point
+        rts
+; The number of the point at offset Y (0: x, 2: y) = its centre + A * size
+@place: sty g3d__wr+5
+        sta g3d__wr+6
+        tax                     ; (its sign)
+        bpl @plus
+        eor #$ff
+        clc
+        adc #1
+@plus:  sta rt_a
+        lda g3d__wt+4
+        sta rt_a+1
+        jsr g3d_umul        ; A: high, rt_a+1: low
+        tax
+        clc
+        lda rt_a+1
+        adc #$40
+        sta rt_a+1
+        txa
+        adc #0
+        asl rt_a+1
+        rol                     ; (product + 64) / 128: up to 253
+        ldy g3d__wr+5
+        bit g3d__wr+6
+        bmi @less
+        clc
+        adc g3d__pa+7,y
+        sta (zp_ptr2),y
+        lda g3d__pa+8,y
+        adc #0
+        iny
+        sta (zp_ptr2),y
+        rts
+@less:  sta rt_a
+        sec
+        lda g3d__pa+7,y
+        sbc rt_a
+        sta (zp_ptr2),y
+        lda g3d__pa+8,y
+        sbc #0
+        iny
+        sta (zp_ptr2),y
+        rts
+
+}
+;;;
+.ifdef G3D_PERSP {
+; Fills the table of the perspective, once: 32768 / n for n = 384 down to
+; 129, a division of 16 bits each. Leaves A and X alone.
+;
+; rt_b: n (2 bytes), +2: the number that is divided, then the result (2
+; bytes), +4: the rest (2 bytes).
+g3d_ptabs:
+        bit g3d_pready
+        bmi @done
+        pha
+        txa
+        pha
+        lda #<384
+        sta rt_b
+        lda #>384
+        sta rt_b+1
+        ldy #0
+@entry: lda #0
+        sta rt_b+2
+        sta rt_b+4
+        sta rt_b+5
+        lda #$80
+        sta rt_b+3
+        ldx #16
+@bit:   asl rt_b+2
+        rol rt_b+3
+        rol rt_b+4
+        rol rt_b+5
+        sec
+        lda rt_b+4
+        sbc rt_b
+        pha
+        lda rt_b+5
+        sbc rt_b+1
+        bcc @small
+        sta rt_b+5
+        pla
+        sta rt_b+4
+        inc rt_b+2
+        bne @count              ; (always)
+@small: pla
+@count: dex
+        bne @bit
+        lda rt_b+2
+        sta g3d_ptab,y
+        lda rt_b                ; the next n is one less
+        bne @low
+        dec rt_b+1
+@low:   dec rt_b
+        iny
+        bne @entry
+        dec g3d_pready
+        lda #0
+        sta rt_b
+        sta rt_b+1
+        pla
+        tax
+        pla
+@done:  rts
+g3d_pready:
+        .byte 0
+}
+
+;;;
+; g3d_faces, with its arguments in g3d__fa (points: 2 bytes, faces: 2,
+; n: 1, seen: 2) and the points in A/X: for each of the n faces 1 if its front is seen, else 0.
+; A face is three of its corners (their numbers), counter-clockwise when
+; one looks at its front; on the screen, where y goes down, they are then
+; clockwise:
+;   (bx - ax) * (cy - ay) < (by - ay) * (cx - ax)
+; The corners of a face must be less than 256 pixels apart, and there can
+; be 64 corners.
+;
+; g3d__wr: the first corner (4 bytes), +4: the left product (3 bytes).
+; g3d__wt: the sides from it to the second (x, y) and the third corner, as
+; 16-bit numbers. rt_b: a product, 3 bytes with its sign.
+g3d_faces:
+        jsr g3d_tables
+        sta zp_ptr0
+        stx zp_ptr0+1
+        lda g3d__fa+2
+        sta zp_ptr1
+        lda g3d__fa+3
+        sta zp_ptr1+1
+        lda g3d__fa+5
+        sta zp_ptr2
+        lda g3d__fa+6
+        sta zp_ptr2+1
+@face:  lda g3d__fa+4
+        bne @some
+        rts
+@some:  dec g3d__fa+4
+        ldy #0
+        lda (zp_ptr1),y
+        asl
+        asl
+        tay
+        ldx #0
+@first: lda (zp_ptr0),y
+        sta g3d__wr,x
+        iny
+        inx
+        cpx #4
+        bne @first
+        ldx #0
+        ldy #1
+@side:  sty rt_a+2
+        lda (zp_ptr1),y
+        asl
+        asl
+        tay
+        sec
+        lda (zp_ptr0),y
+        sbc g3d__wr
+        sta g3d__wt,x
+        iny
+        lda (zp_ptr0),y
+        sbc g3d__wr+1
+        sta g3d__wt+1,x
+        iny
+        sec
+        lda (zp_ptr0),y
+        sbc g3d__wr+2
+        sta g3d__wt+2,x
+        iny
+        lda (zp_ptr0),y
+        sbc g3d__wr+3
+        sta g3d__wt+3,x
+        ldy rt_a+2
+        iny
+        inx
+        inx
+        inx
+        inx
+        cpx #8
+        bne @side
+        ldx #0
+        ldy #6
+        jsr @prod
+        ldx #2
+@keep:  lda rt_b,x
+        sta g3d__wr+4,x
+        dex
+        bpl @keep
+        ldx #2
+        ldy #4
+        jsr @prod
+        lda g3d__wr+4              ; the left product less the right one
+        cmp rt_b
+        lda g3d__wr+5
+        sbc rt_b+1
+        lda g3d__wr+6
+        sbc rt_b+2
+        asl
+        lda #0
+        rol                     ; 1 if it is negative
+        ldy #0
+        sta (zp_ptr2),y
+        inc zp_ptr2
+        bne @vis
+        inc zp_ptr2+1
+@vis:   clc
+        lda zp_ptr1
+        adc #3
+        sta zp_ptr1
+        bcc @more
+        inc zp_ptr1+1
+@more:  jmp @face
+; rt_b (3 bytes, signed) = the 16-bit numbers at g3d__wt,x times g3d__wt,y
+@prod:  lda g3d__wt+1,x
+        eor g3d__wt+1,y
+        sta rt_a+3
+        lda g3d__wt+1,x
+        bpl @xplus
+        sec
+        lda #0
+        sbc g3d__wt,x
+        bcc @xset               ; (always, but for 0)
+@xplus: lda g3d__wt,x
+@xset:  sta rt_a
+        lda g3d__wt+1,y
+        bpl @yplus
+        sec
+        lda #0
+        sbc g3d__wt,y
+        bcc @yset
+@yplus: lda g3d__wt,y
+@yset:  sta rt_a+1
+        jsr g3d_umul
+        sta rt_b+1
+        lda rt_a+1
+        sta rt_b
+        lda #0
+        sta rt_b+2
+        bit rt_a+3
+        bpl @plus
+        sec
+        lda #0
+        sbc rt_b
+        sta rt_b
+        lda #0
+        sbc rt_b+1
+        sta rt_b+1
+        lda #0
+        sbc #0
+        sta rt_b+2
+@plus:  rts
+
+;;;
+.ifdef GFX_HIRES {
+; g3d_edges, with its arguments in g3d__ea (points: 2 bytes, edges: 2,
+; n: 1, seen: 2): draws the edges that are seen, as hires lines with the
+; pen (g3d_line). An edge is its two corners and the two faces it
+; belongs to ($ff: no face); it is drawn if one of the faces is seen, or
+; if it has no first face.
+;
+; The arguments move on with the edges: the line routine uses the
+; registers.
+g3d_edges:
+@edge:  lda g3d__ea+4
+        bne @some
+        rts
+@some:  dec g3d__ea+4
+        lda g3d__ea+2
+        sta zp_ptr0
+        lda g3d__ea+3
+        sta zp_ptr0+1
+        lda g3d__ea+5
+        sta zp_ptr1
+        lda g3d__ea+6
+        sta zp_ptr1+1
+        ldy #2
+        lda (zp_ptr0),y
+        bmi @draw
+        tay
+        lda (zp_ptr1),y
+        bne @draw
+        ldy #3
+        lda (zp_ptr0),y
+        bmi @skip
+        tay
+        lda (zp_ptr1),y
+        beq @skip
+@draw:  lda g3d__ea
+        sta zp_ptr1
+        lda g3d__ea+1
+        sta zp_ptr1+1
+        ldy #1
+        lda (zp_ptr0),y
+        asl
+        asl
+        pha
+        dey
+        lda (zp_ptr0),y
+        asl
+        asl
+        tay
+        ldx #0
+@from:  lda (zp_ptr1),y
+        sta gfx__Line__args,x
+        iny
+        inx
+        cpx #4
+        bne @from
+        pla
+        tay
+@to:    lda (zp_ptr1),y
+        sta gfx__Line__args,x
+        iny
+        inx
+        cpx #8
+        bne @to
+        jsr g3d_line
+@skip:  clc
+        lda g3d__ea+2
+        adc #4
+        sta g3d__ea+2
+        bcc @next
+        inc g3d__ea+3
+@next:  jmp @edge
+}
+
+;;;
+; A view (g3d.go: View) is two slices: the points of the corners (4 bytes
+; each) and one byte for each face. A shape (Shape) is three slices: the
+; corners, the faces, the edges. A slice is a pointer, a length and a
+; capacity of two bytes each.
+
+; (v *View) Project(s *Shape, m *Matrix, cx, cy int16): the corners of the
+; shape on the screen (g3d_project) and its faces that are seen
+; (g3d_faces), as far as the view has room.
+;
+; (v *View) projectP (the same arguments, and depth byte), for
+; ProjectPerspective (g3d.go): the same with a vanishing point
+; (g3d_pproject); it is only in programs that call it (G3D_PERSP).
+.ifdef G3D_PERSP {
+g3d__View__projectP:
+        ldx #9
+@copy:  lda g3d__View__projectP__args,x
+        sta g3d__View__Project__args,x
+        dex
+        bpl @copy
+        lda g3d__View__projectP__args+10
+        bpl @depth
+        lda #127
+@depth: sta g3d__wr+7
+        jsr g3d_vset
+        lda g3d__pa
+        ldx g3d__pa+1
+        jsr g3d_pproject
+        lda g3d__fa
+        ldx g3d__fa+1
+        jmp g3d_faces
+}
+;;;
+g3d__View__Project:
+        jsr g3d_vset
+        lda g3d__pa
+        ldx g3d__pa+1
+        jsr g3d_project
+        lda g3d__fa
+        ldx g3d__fa+1
+        jmp g3d_faces
+;;;
+; The arguments of g3d_project and g3d_faces from those of Project.
+g3d_vset:
+        lda g3d__View__Project__args
+        sta zp_ptr0
+        lda g3d__View__Project__args+1
+        sta zp_ptr0+1
+        lda g3d__View__Project__args+2
+        sta zp_ptr1
+        lda g3d__View__Project__args+3
+        sta zp_ptr1+1
+        lda g3d__View__Project__args+4
+        sta g3d__pa
+        lda g3d__View__Project__args+5
+        sta g3d__pa+1
+        ldy #0
+        lda (zp_ptr1),y
+        sta g3d__pa+2
+        lda (zp_ptr0),y
+        sta g3d__pa+5
+        sta g3d__fa
+        iny
+        lda (zp_ptr1),y
+        sta g3d__pa+3
+        lda (zp_ptr0),y
+        sta g3d__pa+6
+        sta g3d__fa+1
+        iny
+        lda (zp_ptr1),y         ; the corners of the shape,
+        cmp (zp_ptr0),y
+        bcc @corners
+        lda (zp_ptr0),y         ; or as many as there is room for
+@corners:
+        sta g3d__pa+4
+        ldx #3
+@centre:
+        lda g3d__View__Project__args+6,x
+        sta g3d__pa+7,x
+        dex
+        bpl @centre
+        ldy #6
+        lda (zp_ptr1),y
+        sta g3d__fa+2
+        lda (zp_ptr0),y
+        sta g3d__fa+5
+        iny
+        lda (zp_ptr1),y
+        sta g3d__fa+3
+        lda (zp_ptr0),y
+        sta g3d__fa+6
+        iny
+        lda (zp_ptr1),y         ; the faces of the shape, or the room
+        cmp (zp_ptr0),y
+        bcc @faces
+        lda (zp_ptr0),y
+@faces: sta g3d__fa+4
+        rts
+
+;;;
+; (v *View) Draw(s *Shape): the edges of the shape that are seen in the
+; view, with the pen of c64/gfx, in the mode that is drawn in (g3d_edges,
+; g3d_medges).
+g3d__View__Draw:
+        lda g3d__View__Draw__args
+        sta zp_ptr0
+        lda g3d__View__Draw__args+1
+        sta zp_ptr0+1
+        lda g3d__View__Draw__args+2
+        sta zp_ptr1
+        lda g3d__View__Draw__args+3
+        sta zp_ptr1+1
+        ldy #0
+        lda (zp_ptr0),y
+        sta g3d__ea
+        iny
+        lda (zp_ptr0),y
+        sta g3d__ea+1
+        ldy #6
+        lda (zp_ptr0),y
+        sta g3d__ea+5
+        iny
+        lda (zp_ptr0),y
+        sta g3d__ea+6
+        ldy #12
+        lda (zp_ptr1),y
+        sta g3d__ea+2
+        iny
+        lda (zp_ptr1),y
+        sta g3d__ea+3
+        iny
+        lda (zp_ptr1),y
+        sta g3d__ea+4
+.ifdef GFX_HIRES {
+.ifdef GFX_MC {
+        bit gfx__mode
+        bmi g3d_medges
+}
+        jmp g3d_edges
+}
+
+.ifdef GFX_MC {
+; g3d_medges (the arguments of g3d_edges): g3d_edges for
+; multicolour: the edges are lines of gfm_line, with x halved (the
+; corners are on the screen in hires pixels, two of them one pixel of
+; multicolour), so that the body keeps its shape.
+g3d_medges:
+@edge:  lda g3d__ea+4
+        bne @some
+        rts
+@some:  dec g3d__ea+4
+        lda g3d__ea+2
+        sta zp_ptr0
+        lda g3d__ea+3
+        sta zp_ptr0+1
+        lda g3d__ea+5
+        sta zp_ptr1
+        lda g3d__ea+6
+        sta zp_ptr1+1
+        ldy #2
+        lda (zp_ptr0),y
+        bmi @draw
+        tay
+        lda (zp_ptr1),y
+        bne @draw
+        ldy #3
+        lda (zp_ptr0),y
+        bmi @skip
+        tay
+        lda (zp_ptr1),y
+        beq @skip
+@draw:  lda g3d__ea
+        sta zp_ptr1
+        lda g3d__ea+1
+        sta zp_ptr1+1
+        ldy #1
+        lda (zp_ptr0),y
+        asl
+        asl
+        pha
+        dey
+        lda (zp_ptr0),y
+        asl
+        asl
+        tay
+        ldx #0
+@from:  lda (zp_ptr1),y
+        sta gfx__Line__args,x
+        iny
+        inx
+        cpx #4
+        bne @from
+        pla
+        tay
+@to:    lda (zp_ptr1),y
+        sta gfx__Line__args,x
+        iny
+        inx
+        cpx #8
+        bne @to
+        ldx #4
+@half:  lda gfx__Line__args+1,x      ; x / 2, rounded down
+        cmp #$80
+        ror gfx__Line__args+1,x
+        ror gfx__Line__args,x
+        dex
+        dex
+        dex
+        dex
+        bpl @half
+        jsr gfm_line
+@skip:  clc
+        lda g3d__ea+2
+        adc #4
+        sta g3d__ea+2
+        bcc @next
+        inc g3d__ea+3
+@next:  jmp @edge
+}

@@ -41,6 +41,27 @@ func main() {
 	f.Close()
 	check(6, n == 5 && buf[0] == 'H' && buf[4] == 'O' && f.EOF())
 
+	// byte by byte, and nothing after the last one
+	f, _ = dos.Open(2, 8, 2, "SEQ,S,R")
+	got := byte(0)
+	for {
+		c, ok := f.Get()
+		if !ok {
+			break
+		}
+		buf[got] = c
+		got++
+	}
+	f.Close()
+	check(13, got == 5 && buf[0] == 'H' && buf[4] == 'O')
+	// commands made of parts
+	check(14, dos.Rename(8, "SEQ", "SEQ2") == 0)
+	_, code = dos.Status(8, buf[:])
+	check(15, code == 0)
+	check(16, dos.CommandArg(8, "R0:SEQ=", "SEQ2") == 0)
+	n, code = dos.Status(8, buf[:])
+	check(17, code == 0 && n == 12 && string(buf[:n]) == "00, OK,00,00")
+
 	d, err := dos.OpenDir(3, 8)
 	check(7, err == 0)
 	var e dos.DirEntry

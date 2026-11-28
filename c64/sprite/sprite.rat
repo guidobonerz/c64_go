@@ -1,0 +1,63 @@
+; c64_go c64/sprite. The package variable bit has the bit of each sprite.
+
+;;;
+; (n byte, x uint16, y byte): n, x low, x high, y
+sprite__Move:
+        lda sprite__Move__args
+        and #7
+        tay
+        asl a
+        tax
+        lda sprite__Move__args+1
+        sta $d000,x
+        lda sprite__Move__args+3
+        sta $d001,x
+        lda sprite__bit,y
+        ldx sprite__Move__args+2
+        bne @msb
+        eor #$ff
+        and $d010
+        sta $d010
+        rts
+@msb:   ora $d010
+        sta $d010
+        rts
+
+;;;
+; (reg, n byte, on bool): A = reg, X = n, Y = on: sets or clears the bit
+; of the sprite in the VIC register $d000 + reg
+sprite__flag:
+        sty rt_t
+        tay
+        txa
+        and #7
+        tax
+        lda sprite__bit,x
+        ldx rt_t
+        beq @off
+        ora $d000,y
+        sta $d000,y
+        rts
+@off:   eor #$ff
+        and $d000,y
+        sta $d000,y
+        rts
+
+;;;
+; (n byte) uint16
+sprite__X:
+        and #7
+        tay
+        asl a
+        tax
+        lda $d010
+        and sprite__bit,y
+        beq @low
+        lda #1
+@low:   pha
+        lda $d000,x
+        tay
+        pla
+        tax
+        tya
+        rts

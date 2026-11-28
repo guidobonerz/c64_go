@@ -84,35 +84,81 @@ fn expect_green(name: &str, c: Option<(u8, u8, u8)>, asm: &Path) {
     assert!(g as u32 > r as u32 + 40 && g as u32 > b as u32 + 40, "{}: border is not green (rgb {},{},{}): a check failed; assembly in {}", name, r, g, b, asm.display());
 }
 
-fn run_prg(name: &str) {
-    let d = tmpdir(name);
-    let out = d.join(format!("{}.prg", name));
-    let Some(prg) = build(&format!("tests/programs/{}", name), &out) else {
+/// Options for mimic that a test needs (an emulated device): one per line
+/// in `mimic.args` next to the program; `{dir}` is the program's directory.
+fn mimic_args(dir: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(dir.join("mimic.args")) else { return vec![] };
+    let here = dir.to_string_lossy().to_string();
+    text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| l.replace("{dir}", &here)).collect()
+}
+
+fn run_prg(path: &str) {
+    let name = path.replace('/', "_");
+    let d = tmpdir(&name);
+    // dos works on a disk in drive 8: the program is on a D64 and starts from it
+    let disk = path == "dos";
+    let out = d.join(format!("{}.{}", name, if disk { "d64" } else { "prg" }));
+    let rel = format!("tests/programs/{}", path);
+    let Some(prg) = build(&rel, &out) else {
         eprintln!("{}: skipped (rat missing)", name);
         return;
     };
-    let c = border(&["--prg", prg.to_str().unwrap()], 450, &d.join("snap.png"));
-    expect_green(name, c, &out.with_extension("rat"));
+    let file = prg.to_string_lossy().to_string();
+    let mut args: Vec<String> = if disk { vec!["--disk".into(), file, "--autostart".into()] } else { vec!["--prg".into(), file] };
+    args.extend(mimic_args(&Path::new(env!("CARGO_MANIFEST_DIR")).join(&rel)));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let c = border(&args, if disk { 2500 } else { 800 }, &d.join("snap.png"));
+    expect_green(&name, c, &out.with_extension("rat"));
 }
 
-#[test]
-fn core() {
-    run_prg("core");
+macro_rules! programs {
+    ($($name:ident: $path:expr),* $(,)?) => {
+        $(#[test]
+        fn $name() {
+            run_prg($path);
+        })*
+
+        /// Every program in tests/programs (a directory with a main.go) has a test.
+        #[test]
+        fn all_programs_are_tested() {
+            let known = [$($path),*];
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs");
+            let mut dirs = vec![root.clone()];
+            while let Some(d) = dirs.pop() {
+                for e in std::fs::read_dir(&d).unwrap().flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        dirs.push(p);
+                    } else if p.file_name().is_some_and(|n| n == "main.go") {
+                        let rel = d.strip_prefix(&root).unwrap().to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+                        assert!(known.contains(&rel.as_str()), "tests/programs/{} is not in tests/e2e.rs", rel);
+                    }
+                }
+            }
+        }
+    };
 }
 
-#[test]
-fn libs() {
-    run_prg("libs");
-}
-
-#[test]
-fn dos() {
-    let d = tmpdir("dos");
-    let out = d.join("dostest.d64");
-    let Some(img) = build("tests/programs/dos", &out) else { return };
-    let c = border(&["--disk", img.to_str().unwrap(), "--autostart"], 2500, &d.join("snap.png"));
-    expect_green("dos", c, &out.with_extension("rat"));
-}
+// core: the language; gor: goroutines; libs, libs2: the library; the others
+// one package each (sd2iec, uci and wic64 against mimic's devices).
+programs!(
+    core: "core",
+    dos: "dos",
+    g3d: "g3d",
+    g3d_fast: "g3d/fast",
+    g3d_mc: "g3d/mc",
+    gfx: "gfx",
+    gfx_chars: "gfx/chars",
+    gfx_unclipped: "gfx/unclipped",
+    gor: "gor",
+    libs: "libs",
+    libs2: "libs2",
+    sd2iec: "sd2iec",
+    uaudio: "uaudio",
+    uci: "uci",
+    ui: "ui",
+    wic64: "wic64",
+);
 
 #[test]
 fn examples() {
@@ -135,7 +181,8 @@ fn errors() {
         ("func f(n byte) byte { if n == 0 { return 0 }; return f(n - 1) }; func g() { f(3) }", "recursion is not supported"),
         ("var m map[int]int", "maps are not supported"),
         ("func g() { x := 1.5; _ = x }", "floating point"),
-        ("func g() { go g() }", "goroutines"),
+        ("func g() { defer g() }", "defer is not supported"),
+        ("func g() { go println(1) }", "go needs a call of a function or method"),
         ("func g() { var b byte; var w uint16; _ = b + w }", "mismatched types"),
     ];
     let d = tmpdir("errors");
@@ -143,7 +190,7 @@ fn errors() {
     for (i, (src, want)) in cases.iter().enumerate() {
         let p = d.join(format!("c{}", i));
         std::fs::create_dir_all(&p).unwrap();
-        let main = if src.contains("func g()") && src.contains("f(3)") {
+        let main = if src.contains("func g()") && (src.contains("f(3)") || src.contains("go println")) {
             format!("package main\n\n{}\n\nfunc main() {{ g() }}\n", src)
         } else {
             format!("package main\n\n{}\n\nfunc main() {{}}\n", src)

@@ -1,0 +1,103 @@
+; c64_go c64/conv: numbers as text. The package variable scratch (32
+; bytes) takes the result, from offset 16.
+
+;;;
+; (n uint32) byte: n in decimal (1-10 digits) at scratch+16, returns the
+; number of digits. Powers of ten are subtracted until the number goes
+; below zero; that counts the digit.
+conv__dec:
+        ldy #0                  ; digits written
+        ldx #0                  ; the power of ten (4 bytes each)
+        lda conv__dec__args+2
+        ora conv__dec__args+3
+        bne @power
+        ldx #20                 ; below 65536: start with 10000
+@power: lda #$2f
+        sta rt_t
+@sub:   inc rt_t
+        sec
+        lda conv__dec__args
+        sbc @pow10,x
+        sta conv__dec__args
+        lda conv__dec__args+1
+        sbc @pow10+1,x
+        sta conv__dec__args+1
+        lda conv__dec__args+2
+        sbc @pow10+2,x
+        sta conv__dec__args+2
+        lda conv__dec__args+3
+        sbc @pow10+3,x
+        sta conv__dec__args+3
+        bcs @sub
+        lda conv__dec__args     ; one too many: add it back
+        adc @pow10,x
+        sta conv__dec__args
+        lda conv__dec__args+1
+        adc @pow10+1,x
+        sta conv__dec__args+1
+        lda conv__dec__args+2
+        adc @pow10+2,x
+        sta conv__dec__args+2
+        lda conv__dec__args+3
+        adc @pow10+3,x
+        sta conv__dec__args+3
+        lda rt_t
+        cmp #$30
+        bne @digit
+        cpy #0
+        beq @next               ; no leading zeros
+@digit: sta conv__scratch+16,y
+        iny
+@next:  inx
+        inx
+        inx
+        inx
+        cpx #36
+        bne @power
+        lda conv__dec__args
+        ora #$30
+        sta conv__scratch+16,y
+        iny
+        tya
+        rts
+@pow10: .long 1000000000, 100000000, 10000000, 1000000, 100000, 10000, 1000, 100, 10
+
+;;;
+; (v uint16, off byte): A = low, X = high byte, Y = offset: four hex
+; digits at scratch+Y
+conv__hex:
+        pha
+        txa
+        jsr @byte
+        pla
+@byte:  pha
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        jsr @digit
+        pla
+        and #15
+@digit: cmp #10
+        bcc @dec
+        adc #6                  ; A-F (the carry is set)
+@dec:   adc #$30
+        sta conv__scratch,y
+        iny
+        rts
+
+;;;
+; (v uint16): A = low, X = high byte: sixteen binary digits at scratch+16
+conv__bin:
+        sta rt_t
+        stx rt_t+1
+        ldy #0
+@bit:   asl rt_t
+        rol rt_t+1
+        lda #$18
+        rol a                   ; "0" or "1"
+        sta conv__scratch+16,y
+        iny
+        cpy #16
+        bne @bit
+        rts

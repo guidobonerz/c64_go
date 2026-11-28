@@ -1,0 +1,319 @@
+; c64_go c64/uci: the Ultimate command interface.
+;
+;   $DF1C  write: control    bit 0 push command, 1 data accepted,
+;                            2 abort, 3 clear error
+;          read:  status     bit 7 data available, 6 status available,
+;                            5-4 state (00 idle, 01 busy, 10 last data,
+;                            11 more data), 3 error, 2 abort pending,
+;                            1 accept pending
+;   $DF1D  write: command bytes (target, command, parameters)
+;          read:  $C9 if the interface is there
+;   $DF1E  read:  response data
+;   $DF1F  read:  status text ("00,OK")
+;
+; The Ultimate answers when it gets to it: every step waits for the state
+; bits, there are no fixed delays.
+;
+; rt_t: the bytes Read has read; rt_n: the bytes of Finish; rt_r: the
+; number of Code, rt_r+1: the error of Finish, rt_r+2: bit 7 if PutString
+; converts.
+
+;;;
+; func Present() bool
+uci__Present:
+        lda $df1d
+        cmp #$c9
+        beq uci_one
+        lda #0
+        rts
+uci_one:
+        lda #1
+        rts
+
+;;;
+; func Begin(target, command byte): makes the interface idle (what is left
+; of the last command is accepted or aborted) and starts a command.
+uci__Begin:
+        tay
+        lda $df1c
+        and #$08
+        beq @state
+        sta $df1c               ; clear the error
+@state: lda $df1c
+        and #$30
+        beq @idle
+        cmp #$10
+        beq @state              ; busy
+        cmp #$30
+        bne @accept
+        lda #$04                ; more data: abort
+        sta $df1c
+@abort: lda $df1c
+        and #$04
+        bne @abort
+        beq @state
+@accept:
+        jsr uci__Accept
+        jmp @state
+@idle:  sty $df1d
+        stx $df1d
+        rts
+
+;;;
+; func Accept() bool: accepts the data and the status of this packet;
+; true if another packet follows.
+uci__Accept:
+        lda #$02
+        sta $df1c
+@wait:  lda $df1c
+        and #$02
+        bne @wait
+@busy:  lda $df1c
+        and #$30
+        cmp #$10
+        beq @busy
+        and #$20
+        beq @done
+        lda #1
+@done:  rts
+
+;;;
+; func PutUint16(v uint16), func Put(b byte): parameters of the command
+uci__PutUint16:
+        sta $df1d
+        stx $df1d
+        rts
+;;;
+uci__Put:
+        sta $df1d
+        rts
+
+;;;
+; func PutString(s string): the text as ASCII
+; func PutBytes(data []byte): the bytes as they are
+; (a string and a slice both start with the pointer and the length)
+uci__PutString:
+        ldx #3
+@copy:  lda uci__PutString__args,x
+        sta uci__PutBytes__args,x
+        dex
+        bpl @copy
+        lda #$80
+        .byte $2c               ; BIT: skips the LDA
+uci__PutBytes:
+        lda #0
+        sta rt_r+2
+        lda uci__PutBytes__args
+        sta zp_ptr0
+        lda uci__PutBytes__args+1
+        sta zp_ptr0+1
+        ldy #0
+@loop:  lda uci__PutBytes__args+2
+        bne @count
+        lda uci__PutBytes__args+3
+        beq @done
+        dec uci__PutBytes__args+3
+@count: dec uci__PutBytes__args+2
+        lda (zp_ptr0),y
+        bit rt_r+2
+        bpl @raw
+        cmp #$a4                ; PETSCII to ASCII: the underscore,
+        bne @low
+        lda #$5f
+@low:   cmp #$41                ; unshifted letters are small letters,
+        bcc @raw
+        cmp #$5b
+        bcs @high
+        ora #$20
+@high:  cmp #$c1                ; shifted letters are capitals
+        bcc @raw
+        cmp #$db
+        bcs @raw
+        and #$7f
+@raw:   sta $df1d
+        iny
+        bne @loop
+        inc zp_ptr0+1
+        bne @loop
+@done:  rts
+
+;;;
+; func Push() bool: runs the command and waits for the answer; false if
+; the interface did not take the command.
+uci__Push:
+        lda #$01
+        sta $df1c
+@busy:  lda $df1c
+        and #$30
+        cmp #$10
+        beq @busy
+        lda $df1c
+        and #$08
+        bne @no
+        lda #1
+        rts
+@no:    lda #0
+        rts
+
+;;;
+; func Read(buf []byte) uint16: the data of this packet, as far as it
+; fits; returns the number of bytes. What does not fit can be read with
+; another call, or is dropped by Accept.
+uci__Read:
+        lda uci__Read__args
+        sta zp_ptr1
+        lda uci__Read__args+1
+        sta zp_ptr1+1
+        lda #0
+        sta rt_t
+        sta rt_t+1
+        tay
+@loop:  bit $df1c
+        bpl @done               ; no more data
+        lda rt_t
+        cmp uci__Read__args+2
+        lda rt_t+1
+        sbc uci__Read__args+3
+        bcs @done               ; full
+        lda $df1e
+        sta (zp_ptr1),y
+        inc rt_t
+        bne @next
+        inc rt_t+1
+@next:  iny
+        bne @loop
+        inc zp_ptr1+1
+        bne @loop
+@done:  lda rt_t
+        ldx rt_t+1
+        rts
+
+;;;
+; func Status(buf []byte) byte: the status text, as far as it fits (and
+; at most 255 bytes); returns its length.
+uci__Status:
+        lda uci__Status__args
+        sta zp_ptr1
+        lda uci__Status__args+1
+        sta zp_ptr1+1
+        ldx uci__Status__args+2
+        lda uci__Status__args+3
+        beq @room
+        ldx #255
+@room:  stx rt_t
+        ldy #0
+@loop:  bit $df1c
+        bvc @done
+        cpy rt_t
+        bcs @done
+        lda $df1f
+        sta (zp_ptr1),y
+        iny
+        bne @loop
+@done:  tya
+        rts
+
+;;;
+; func Code() byte: the number at the start of the status text
+; ("82,FILE NOT FOUND" -> 82); 0 if there is no status. Reads the status
+; to its end.
+uci__Code:
+        lda #0
+        sta rt_r
+        bit $df1c
+        bvc @done
+        lda $df1f
+        and #$0f
+        asl a
+        sta rt_r
+        asl a
+        asl a
+        adc rt_r                ; * 10 (the carry is clear)
+        sta rt_r
+        bit $df1c
+        bvc @done
+        lda $df1f
+        and #$0f
+        clc
+        adc rt_r
+        sta rt_r
+@rest:  bit $df1c
+        bvc @done
+        lda $df1f
+        jmp @rest
+@done:  lda rt_r
+        rts
+
+;;;
+; func run0() byte: run for a command without data in its answer;
+; returns the error.
+uci__run0:
+        lda #0
+        sta uci__run__args+2
+        sta uci__run__args+3
+        jsr uci__run
+        tya
+        rts
+
+;;;
+; func run(out []byte) (n uint16, err byte): runs the command (Push) and
+; collects its answer (Finish); err is 255 if the interface did not take
+; the command.
+uci__run:
+        ldx #3
+@copy:  lda uci__run__args,x
+        sta uci__Finish__args,x
+        dex
+        bpl @copy
+        jsr uci__Push
+        bne uci__Finish
+        tax
+        ldy #255
+        rts
+
+; func Finish(out []byte) (n uint16, err byte): after Push, collects the
+; data of all packets in out (what does not fit is dropped); n is its
+; length and err the first status number that is not 0. The arguments
+; move on with the data.
+uci__Finish:
+        lda #0
+        sta rt_n
+        sta rt_n+1
+        sta rt_r+1
+@pack:  ldx #3
+@args:  lda uci__Finish__args,x
+        sta uci__Read__args,x
+        dex
+        bpl @args
+        jsr uci__Read           ; rt_t: the bytes of this packet
+        clc
+        lda rt_t
+        adc rt_n
+        sta rt_n
+        lda rt_t+1
+        adc rt_n+1
+        sta rt_n+1
+        clc                     ; out += bytes, len(out) -= bytes
+        lda rt_t
+        adc uci__Finish__args
+        sta uci__Finish__args
+        lda rt_t+1
+        adc uci__Finish__args+1
+        sta uci__Finish__args+1
+        sec
+        lda uci__Finish__args+2
+        sbc rt_t
+        sta uci__Finish__args+2
+        lda uci__Finish__args+3
+        sbc rt_t+1
+        sta uci__Finish__args+3
+        jsr uci__Code
+        ldx rt_r+1
+        bne @have
+        sta rt_r+1
+@have:  jsr uci__Accept
+        bne @pack
+        lda rt_n
+        ldx rt_n+1
+        ldy rt_r+1
+        rts

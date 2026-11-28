@@ -1,19 +1,24 @@
 ; c64_go c64/irq: raster interrupt dispatcher
 ; The KERNAL entry at $FF48 has pushed A, X, Y.
 
+;;;
 irq__dispatch:
         lda $d019
         sta $d019               ; acknowledge
         and #1
         bne @raster
-        jmp $ea31               ; not ours
+        jmp irq__chain          ; not ours
 @raster:
-        ; save the runtime registers $02-$15 and the pointers $fb-$fe
+        ; save the runtime registers $02-$15 and the pointers $f9-$fe
         ldx #$13
 @save:  lda $02,x
         pha
         dex
         bpl @save
+        lda $f9
+        pha
+        lda $fa
+        pha
         lda $fb
         pha
         lda $fc
@@ -52,6 +57,10 @@ irq__dispatch:
         sta $fc
         pla
         sta $fb
+        pla
+        sta $fa
+        pla
+        sta $f9
         ldx #0
 @rest:  pla
         sta $02,x
@@ -60,19 +69,34 @@ irq__dispatch:
         bne @rest
         ; after the last handler of the frame: KERNAL keyboard scan and clock
         lda irq__cur
-        bne @short
+        beq irq__chain
+        jmp $ea81
+; The interrupt routine that was installed before this one (the KERNAL's,
+; or the task switch of the goroutines): the address is the operand.
+irq__chain:
         jmp $ea31
-@short: jmp $ea81
 
+;;;
 irq__install:
         sei
         lda #$7f
         sta $dc0d               ; CIA1 interrupts off
         lda $dc0d
+        lda $0314
+        cmp #<irq__dispatch
+        bne @first
+        lda $0315
+        cmp #>irq__dispatch
+        beq @set                ; installed already
+@first: lda $0314
+        sta irq__chain+1
+        lda $0315
+        sta irq__chain+2
         lda #<irq__dispatch
         sta $0314
         lda #>irq__dispatch
         sta $0315
+@set:
         lda #0
         sta irq__cur
         lda irq__lines
@@ -86,16 +110,24 @@ irq__install:
         cli
         rts
 
+;;;
 irq__uninstall:
         sei
         lda #0
         sta $d01a
         lda #$ff
         sta $d019
-        lda #$31
+        lda $0314               ; ours is the first routine: take it out
+        cmp #<irq__dispatch
+        bne @keep
+        lda $0315
+        cmp #>irq__dispatch
+        bne @keep
+        lda irq__chain+1
         sta $0314
-        lda #$ea
+        lda irq__chain+2
         sta $0315
+@keep:
         lda #$81
         sta $dc0d
         cli

@@ -35,3 +35,4 @@ func Load(verify byte, addr uint16) (byte, uint16) { return ErrDeviceMissing, ad
 func Save(start, end uint16) byte                  { return ErrDeviceMissing }
 func Rdtim() (lo, mid, hi byte)                    { return 0, 0, 0 }
 func Settim(lo, mid, hi byte)                      {}
+func Jiffies() uint16                              { return 0 }
