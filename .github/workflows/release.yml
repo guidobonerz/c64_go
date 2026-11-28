@@ -1,0 +1,172 @@
+name: Release
+
+# Runs only when a version tag such as v0.1.0 is pushed.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every target is built natively on a runner of that architecture,
+        # as in c64_rust.
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            upx: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            upx: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            upx: true
+    steps:
+      - uses: actions/checkout@v4
+
+      # c64_go has no dependencies and builds with stable Rust; the c64
+      # library (c64/...) is embedded in the executable by build.rs.
+      - name: Install toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --bin c64_go
+
+      # UPX packs the executable on Linux and Windows only. macOS is skipped:
+      # packed binaries break Apple Silicon signing.
+      - name: Install UPX (Linux)
+        if: matrix.upx && runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y upx-ucl
+
+      - name: Install UPX (Windows)
+        if: matrix.upx && runner.os == 'Windows'
+        run: choco install upx --no-progress -y
+
+      - name: Pack with UPX
+        if: matrix.upx
+        shell: bash
+        run: |
+          bin="target/release/c64_go"
+          [ "$RUNNER_OS" = "Windows" ] && bin="$bin.exe"
+          upx --version | head -1
+          upx --best --lzma "$bin"
+          upx -t "$bin"
+
+      # The executable carries the library; the archive adds its source
+      # (for gopls: the `replace` line in go.mod), the examples and the docs.
+      - name: Package
+        shell: bash
+        run: |
+          name="c64_go-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          bin="c64_go"
+          [ "$RUNNER_OS" = "Windows" ] && bin="c64_go.exe"
+          mkdir -p "dist/$name/docs"
+          cp "target/release/$bin" go.mod README.md "dist/$name/"
+          cp -r c64 examples "dist/$name/"
+          cp docs/c64_go-guide.md docs/c64_go-guide.pdf "dist/$name/docs/"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
+          else
+            chmod +x "dist/$name/$bin"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          fi
+          echo "ASSET=dist/$name.${{ matrix.archive }}" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: c64_go-${{ matrix.target }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Release notes
+        run: |
+          cat > notes.md <<EOF
+          ## Installation
+
+          c64_go is one executable; the \`c64\` library is built into it. It needs the
+          assembler [rat](https://github.com/guidobonerz/rat) (on the \`PATH\`, in
+          \`C64GO_RAT\` or given with \`-rat\`), and mimic for \`c64_go run\`
+          (\`C64GO_MIMIC\` or \`-mimic\`). Go itself is not needed to compile.
+
+          Unpack the archive for your platform and put its folder on your \`PATH\`.
+
+          ## Running the executable
+
+          **Linux**: unpack, make \`c64_go\` executable and put the folder on your \`PATH\`:
+          \`\`\`
+          tar -xzf c64_go-*-linux-gnu.tar.gz && cd c64_go-*/
+          chmod +x c64_go
+          export PATH="\$PWD:\$PATH"
+          \`\`\`
+          **macOS**: same steps, but the file is not notarized, so Gatekeeper blocks
+          it until the quarantine flag is removed:
+          \`\`\`
+          tar -xzf c64_go-*-apple-darwin.tar.gz && cd c64_go-*/
+          chmod +x c64_go
+          xattr -dr com.apple.quarantine .
+          export PATH="\$PWD:\$PATH"
+          \`\`\`
+          **Windows**: unpack the zip, then unblock the files and add the folder to your
+          \`PATH\` in PowerShell (open a new terminal afterwards):
+          \`\`\`
+          cd c64_go-*
+          Get-ChildItem -Recurse | Unblock-File
+          \$user = [Environment]::GetEnvironmentVariable("Path", "User")
+          [Environment]::SetEnvironmentVariable("Path", "\$user;\$PWD", "User")
+          \`\`\`
+          If SmartScreen warns, choose *More info > Run anyway*.
+
+          To keep the \`PATH\` entry on Linux / macOS, add the \`export\` line to your shell
+          profile (\`~/.bashrc\`, \`~/.zshrc\`). Check the setup with \`c64_go\` (it prints
+          its usage).
+
+          Try it with \`c64_go build -o hello.prg ./examples/hello\` in the unpacked
+          folder. The archive also contains the source of the \`c64\` library (\`c64/\`,
+          for gopls: point the \`replace\` line of your \`go.mod\` at the folder) and the
+          documentation (\`docs/c64_go-guide.pdf\`, also as Markdown).
+
+          Verify downloads against \`SHA256SUMS.txt\`.
+          EOF
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          body_path: notes.md
+          generate_release_notes: true
